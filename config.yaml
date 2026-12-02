@@ -1,0 +1,58 @@
+# Binance trading bot — configuration.
+# Edit the values below to tune the strategy. No API keys here;
+# keys live in .env (see .env.example).
+
+# Market to trade (Binance Spot symbol) and candle size.
+symbol: BTCUSDT
+interval: 1h
+# How many historical candles to fetch for backtests / indicator warm-up.
+limit: 1000
+
+strategy:
+  # EMA crossover: buy when the fast EMA crosses above the slow EMA,
+  # sell when it crosses back below.
+  ema_fast: 12
+  ema_slow: 26
+  # RSI filter: only buy when RSI is below this (not overbought).
+  rsi_period: 14
+  rsi_overbought: 70
+
+  # Exits, in percent from the entry price.
+  stop_loss_pct: 2.0
+  take_profit_pct: 4.0
+
+risk:
+  # Fraction of the available balance used for each single trade.
+  position_size_pct: 10.0
+  # If realised losses in one UTC day reach this % of the starting
+  # balance, no new trades are opened for the rest of the day.
+  max_daily_loss_pct: 2.0
+  # Binance Spot taker fee (0.1% by default; 0.075% with BNB discount).
+  fee_pct: 0.1
+
+account:
+  # Virtual starting balance (paper trading) and backtest starting cash.
+  starting_balance_usdt: 1000.0
+
+binance:
+  # Public market-data endpoint (no keys needed). The main
+  # api.binance.com host is geo-restricted in some regions; this
+  # endpoint serves the same public klines/ticker data.
+  base_url: https://data-api.binance.vision
+  # true = Binance Spot Testnet (fake funds) for live mode.
+  # Only set false when you really mean mainnet real money.
+  testnet: true
+
+live:
+  # Live trading is OFF unless ALL THREE gates are set:
+  #   1. enabled: true below
+  #   2. LIVE_TRADING=true in .env
+  #   3. confirm: exactly "I UNDERSTAND THE RISK" below
+  enabled: false
+  confirm: ""
+
+paper:
+  # Seconds between price checks in paper mode.
+  poll_seconds: 10
+  # Simulated trades are appended here.
+  log_file: paper_trades.csv
