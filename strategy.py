@@ -1,14 +1,20 @@
-"""Strategy: EMA fast/slow crossover with an RSI filter (long-only, spot).
+"""Strategies (long-only, spot). Pure functions: they take a DataFrame
+and return signals, so the same code drives the backtester, paper
+trading and live trading.
 
-Rules
------
-BUY  when the fast EMA crosses above the slow EMA AND the RSI is below
-     the overbought level (i.e. the move is not already exhausted).
-SELL when the fast EMA crosses back below the slow EMA.
+1. EMA (default): fast/slow EMA crossover with an RSI filter.
+   BUY  when the fast EMA crosses above the slow EMA AND the RSI is below
+        the overbought level (i.e. the move is not already exhausted).
+   SELL when the fast EMA crosses back below the slow EMA.
+
+2. RSI + MACD: MACD crossover confirmed by RSI.
+   BUY  when MACD crosses above its signal line AND RSI is inside the
+        oversold..overbought band (momentum turning up, with room to run
+        and not in freefall).
+   SELL when MACD crosses back below its signal line OR RSI reaches the
+        overbought level (momentum exhausted).
+
 Exits also happen on stop-loss / take-profit (handled by the caller).
-
-All functions here are pure: they take a DataFrame and return signals,
-so the same code drives the backtester, paper trading and live trading.
 """
 
 import pandas as pd
@@ -23,7 +29,12 @@ def compute_rsi(close, period=14):
     avg_loss = loss.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean()
     rs = avg_gain / avg_loss.replace(0, float("nan"))
     rsi = 100.0 - (100.0 / (1.0 + rs))
-    # Flat market (no gains and no losses) -> neutral 50.
+    # No losses at all (avg_loss == 0) with some gains means every move
+    # was up: RSI is 100, not neutral. (Previously the 0/NaN above made
+    # this case fall through to fillna(50), so the overbought filter was
+    # blind during a pure rally.) Flat market (no gains AND no losses)
+    # still falls through to the neutral 50 below.
+    rsi = rsi.mask((avg_loss == 0) & (avg_gain > 0), 100.0)
     return rsi.fillna(50.0)
 
 
@@ -50,6 +61,53 @@ def add_signals(df, rsi_overbought=70):
     bearish_cross = (out["ema_fast"] < out["ema_slow"]) & (prev_fast >= prev_slow)
     out.loc[bullish_cross & (out["rsi"] < rsi_overbought), "signal"] = "BUY"
     out.loc[bearish_cross, "signal"] = "SELL"
+    return out
+
+
+def compute_macd(close, fast=12, slow=26, signal=9):
+    """MACD line, signal line and histogram.
+
+    Returns a DataFrame with 'macd', 'macd_signal' and 'macd_hist'
+    (macd - macd_signal), aligned to ``close``.
+    """
+    ema_fast = close.ewm(span=fast, adjust=False).mean()
+    ema_slow = close.ewm(span=slow, adjust=False).mean()
+    macd = ema_fast - ema_slow
+    macd_signal = macd.ewm(span=signal, adjust=False).mean()
+    return pd.DataFrame(
+        {"macd": macd, "macd_signal": macd_signal,
+         "macd_hist": macd - macd_signal}
+    )
+
+
+def add_rsi_macd_indicators(df, macd_fast=12, macd_slow=26, macd_signal=9,
+                            rsi_period=14):
+    """Add macd, macd_signal, macd_hist and rsi columns to a candle DataFrame."""
+    out = df.copy()
+    macd = compute_macd(out["close"], macd_fast, macd_slow, macd_signal)
+    out["macd"] = macd["macd"]
+    out["macd_signal"] = macd["macd_signal"]
+    out["macd_hist"] = macd["macd_hist"]
+    out["rsi"] = compute_rsi(out["close"], period=rsi_period)
+    return out
+
+
+def add_rsi_macd_signals(df, rsi_oversold=30, rsi_overbought=70):
+    """Add a 'signal' column for the RSI + MACD variant.
+
+    BUY needs a bullish MACD crossover on this candle plus RSI inside
+    the (oversold, overbought) band. SELL needs a bearish MACD crossover
+    or RSI at/above the overbought level.
+    """
+    out = df.copy()
+    out["signal"] = "HOLD"
+    prev_macd = out["macd"].shift(1)
+    prev_sig = out["macd_signal"].shift(1)
+    bullish_cross = (out["macd"] > out["macd_signal"]) & (prev_macd <= prev_sig)
+    bearish_cross = (out["macd"] < out["macd_signal"]) & (prev_macd >= prev_sig)
+    in_band = (out["rsi"] > rsi_oversold) & (out["rsi"] < rsi_overbought)
+    out.loc[bullish_cross & in_band, "signal"] = "BUY"
+    out.loc[bearish_cross | (out["rsi"] >= rsi_overbought), "signal"] = "SELL"
     return out
 
 

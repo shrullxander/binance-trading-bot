@@ -30,7 +30,8 @@ import sys
 import time
 from datetime import datetime, timezone
 
-from backtest import load_config, print_summary, run_backtest
+from backtest import (STRATEGIES, compare_backtests, load_config,
+                      print_comparison, print_summary, run_backtest)
 from market import DEFAULT_BASE_URL, get_klines, get_price, klines_to_df
 from strategy import add_indicators, add_signals
 
@@ -111,11 +112,13 @@ def run_paper(cfg, iterations=None, poll_seconds=None):
         log_fh.flush()
 
     n = 0
+    last_price = None
     try:
         while iterations is None or n < iterations:
             n += 1
             try:
                 price = get_price(symbol, base_url=base_url)
+                last_price = price
                 raw = get_klines(symbol, interval, limit=100, base_url=base_url)
                 df = klines_to_df(raw)
                 df = add_indicators(df, strat["ema_fast"], strat["ema_slow"],
@@ -188,9 +191,17 @@ def run_paper(cfg, iterations=None, poll_seconds=None):
     finally:
         log_fh.close()
 
-    print(f"[paper] done: {state.trades} simulated trade(s), "
-          f"final equity ${state.equity(get_price(symbol, base_url=base_url)):,.2f} "
-          f"(trades logged to {log_file})")
+    try:
+        final_price = get_price(symbol, base_url=base_url)
+    except Exception:  # noqa: BLE001 - fall back to the last polled price
+        final_price = last_price
+    if final_price is None:
+        print(f"[paper] done: {state.trades} simulated trade(s) "
+              f"(trades logged to {log_file})")
+    else:
+        print(f"[paper] done: {state.trades} simulated trade(s), "
+              f"final equity ${state.equity(final_price):,.2f} "
+              f"(trades logged to {log_file})")
 
 
 # --------------------------------------------------------------------------
@@ -210,6 +221,13 @@ def live_gates_pass(cfg):
 
 
 def run_live(cfg):
+    # Load .env FIRST: gate 2 (LIVE_TRADING=true) is documented as
+    # living in .env, so it must be visible to the gate check below.
+    # Keys are still only read after all three gates pass.
+    from dotenv import load_dotenv
+
+    load_dotenv()
+
     ok, reason = live_gates_pass(cfg)
     if not ok:
         print("[live] REFUSED — live trading is OFF.")
@@ -220,9 +238,6 @@ def run_live(cfg):
         return 2
 
     # Keys are read from the environment only; they are never printed.
-    from dotenv import load_dotenv
-
-    load_dotenv()
     api_key = os.environ.get("BINANCE_API_KEY", "")
     api_secret = os.environ.get("BINANCE_API_SECRET", "")
     if not api_key or not api_secret:
@@ -345,6 +360,11 @@ def main():
     p_back.add_argument("--symbol", default=None)
     p_back.add_argument("--interval", default=None)
     p_back.add_argument("--limit", type=int, default=None)
+    p_back.add_argument("--strategy", default="ema", choices=STRATEGIES,
+                        help="Which variant to run (default: ema).")
+    p_back.add_argument("--compare", action="store_true",
+                        help="Run both variants on the same klines and "
+                             "print a side-by-side comparison.")
 
     p_paper = sub.add_parser("paper", help="Simulated live trading (default).")
     p_paper.add_argument("--config", default="config.yaml")
@@ -359,8 +379,15 @@ def main():
     cfg = load_config(args.config)
 
     if args.mode == "backtest":
+        if args.compare:
+            results = compare_backtests(cfg, symbol=args.symbol,
+                                        interval=args.interval,
+                                        limit=args.limit)
+            print_comparison(results)
+            return 0
         summary, _ = run_backtest(cfg, symbol=args.symbol,
-                                  interval=args.interval, limit=args.limit)
+                                  interval=args.interval, limit=args.limit,
+                                  strategy_name=args.strategy)
         print_summary(summary)
         return 0
     if args.mode == "paper":

@@ -1,4 +1,4 @@
-"""Backtester for the EMA-crossover + RSI strategy.
+"""Backtester for the EMA-crossover + RSI and RSI + MACD strategies.
 
 Fetches historical klines from Binance's PUBLIC market-data endpoint
 (no API keys needed) and simulates the strategy candle by candle,
@@ -8,8 +8,15 @@ halt.
 Run standalone:
     python backtest.py [--config config.yaml] [--symbol BTCUSDT]
                        [--interval 1h] [--limit 1000]
+                       [--strategy ema|rsi_macd] [--compare]
 
-Or import run_backtest() from bot.py.
+Or import run_backtest() / compare_backtests() from bot.py.
+
+--strategy picks one variant (default: ema, the original behaviour).
+--compare runs BOTH variants on the same fetched klines and prints a
+side-by-side table, so the comparison is apples-to-apples: same data,
+same fees, same stop-loss / take-profit, same position sizing — only
+the entry/exit signal logic differs.
 """
 
 import argparse
@@ -19,11 +26,48 @@ from datetime import datetime, timezone
 import pandas as pd
 
 from market import DEFAULT_BASE_URL, get_klines, klines_to_df
-from strategy import add_indicators, add_signals
+from strategy import (add_indicators, add_rsi_macd_indicators,
+                      add_rsi_macd_signals, add_signals)
+
+STRATEGIES = ("ema", "rsi_macd")
 
 
-def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None):
-    """Run the backtest. Returns (summary dict, trades DataFrame)."""
+def _apply_strategy(df, cfg, strategy_name):
+    """Add indicator + signal columns for one variant. Returns
+    (df_with_signals, warmup_candles)."""
+    strat = cfg["strategy"]
+    if strategy_name == "rsi_macd":
+        rm = strat.get("rsi_macd", {})
+        df = add_rsi_macd_indicators(
+            df,
+            rm.get("macd_fast", 12), rm.get("macd_slow", 26),
+            rm.get("macd_signal", 9), rm.get("rsi_period", 14),
+        )
+        df = add_rsi_macd_signals(
+            df, rm.get("rsi_oversold", 30), rm.get("rsi_overbought", 70))
+        # MACD signal line is an EMA of the MACD line, so it needs the
+        # slow EMA's history plus its own span before it is meaningful.
+        warmup = max(rm.get("macd_slow", 26) + rm.get("macd_signal", 9),
+                     rm.get("rsi_period", 14)) + 2
+    elif strategy_name == "ema":
+        df = add_indicators(df, strat["ema_fast"], strat["ema_slow"],
+                            strat["rsi_period"])
+        df = add_signals(df, strat["rsi_overbought"])
+        warmup = max(strat["ema_slow"], strat["rsi_period"]) + 2
+    else:
+        raise ValueError(f"unknown strategy {strategy_name!r} "
+                         f"(expected one of {STRATEGIES})")
+    return df, warmup
+
+
+def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None,
+                 strategy_name="ema", df=None):
+    """Run the backtest. Returns (summary dict, trades DataFrame).
+
+    Pass ``df`` (a klines DataFrame from klines_to_df) to reuse already
+    fetched candles — used by compare_backtests so both variants run
+    on identical data. Otherwise klines are fetched from Binance.
+    """
     symbol = symbol or cfg["symbol"]
     interval = interval or cfg["interval"]
     limit = limit or cfg.get("limit", 1000)
@@ -38,12 +82,11 @@ def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None):
     tp_pct = float(strat["take_profit_pct"]) / 100.0
     max_daily_loss = float(risk["max_daily_loss_pct"]) / 100.0 * start_balance
 
-    raw = get_klines(symbol, interval, limit=limit, base_url=base_url)
-    df = klines_to_df(raw)
-    df = add_indicators(df, strat["ema_fast"], strat["ema_slow"], strat["rsi_period"])
-    df = add_signals(df, strat["rsi_overbought"])
+    if df is None:
+        raw = get_klines(symbol, interval, limit=limit, base_url=base_url)
+        df = klines_to_df(raw)
+    df, warmup = _apply_strategy(df, cfg, strategy_name)
     # Warm-up: indicators need history before signals are meaningful.
-    warmup = max(strat["ema_slow"], strat["rsi_period"]) + 2
     df = df.iloc[warmup:]
 
     cash = start_balance
@@ -59,8 +102,6 @@ def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None):
 
     for ts, row in df.iterrows():
         price = float(row["close"])
-        # Mark-to-market equity for the drawdown calculation.
-        equity_curve.append(cash + qty * price)
 
         if qty > 0:
             # Stop-loss / take-profit checked against the candle range.
@@ -96,6 +137,10 @@ def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None):
             entry_price = price
             entry_time = ts
 
+        # Mark-to-market equity AFTER this candle's trades, so the
+        # drawdown reflects post-trade equity (incl. fees paid).
+        equity_curve.append(cash + qty * price)
+
     # Close any open position at the last close (for reporting only).
     if qty > 0:
         last_price = float(df["close"].iloc[-1])
@@ -109,6 +154,8 @@ def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None):
             "pnl_usdt": round(pnl, 2), "reason": "close-at-end",
         })
         qty = 0.0
+    # Final equity point: cash after the close-at-end exit.
+    equity_curve.append(cash)
 
     closed = trades
     wins = [t for t in closed if t["pnl_usdt"] > 0]
@@ -121,6 +168,7 @@ def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None):
     buy_hold = (last_close / first_close - 1.0) * 100.0
 
     summary = {
+        "strategy": strategy_name,
         "symbol": symbol,
         "interval": interval,
         "candles": int(len(df)),
@@ -141,7 +189,8 @@ def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None):
 
 
 def print_summary(summary):
-    print(f"\n===== Backtest: {summary['symbol']} {summary['interval']} =====")
+    print(f"\n===== Backtest [{summary['strategy']}]: "
+          f"{summary['symbol']} {summary['interval']} =====")
     print(f"Period:            {summary['period_start']} -> {summary['period_end']}")
     print(f"Candles:           {summary['candles']}")
     print(f"Starting balance:  ${summary['starting_balance_usdt']:,.2f}")
@@ -156,6 +205,62 @@ def print_summary(summary):
     print("====================================================\n")
 
 
+def compare_backtests(cfg, symbol=None, interval=None, limit=None,
+                      base_url=None):
+    """Run every strategy in STRATEGIES on the SAME fetched klines.
+
+    Returns a list of (summary, trades) in STRATEGIES order. Fetching
+    once guarantees the comparison is apples-to-apples.
+    """
+    symbol = symbol or cfg["symbol"]
+    interval = interval or cfg["interval"]
+    limit = limit or cfg.get("limit", 1000)
+    base_url = base_url or cfg.get("binance", {}).get("base_url", DEFAULT_BASE_URL)
+    raw = get_klines(symbol, interval, limit=limit, base_url=base_url)
+    df = klines_to_df(raw)
+    results = []
+    for name in STRATEGIES:
+        # Fresh copy per variant: _apply_strategy adds different columns.
+        summary, trades = run_backtest(cfg, symbol=symbol, interval=interval,
+                                       limit=limit, base_url=base_url,
+                                       strategy_name=name, df=df.copy())
+        results.append((summary, trades))
+    return results
+
+
+def print_comparison(results):
+    """Print a side-by-side table of backtest summaries."""
+    summaries = [s for s, _ in results]
+    first = summaries[0]
+    print(f"\n===== Strategy comparison: {first['symbol']} "
+          f"{first['interval']} =====")
+    print("Same fetched klines for both; each variant drops its own "
+          "warm-up candles, so periods differ by a few candles.")
+    print(f"Starting balance: ${first['starting_balance_usdt']:,.2f}")
+    rows = [
+        ("Candles", lambda s: str(s["candles"])),
+        ("Period start",
+         lambda s: s["period_start"][:16].replace("T", " ")),
+        ("Final balance ($)", lambda s: f"{s['final_balance_usdt']:,.2f}"),
+        ("Total return (%)", lambda s: f"{s['total_return_pct']:+.2f}"),
+        ("Buy & hold (%)", lambda s: f"{s['buy_and_hold_pct']:+.2f}"),
+        ("Trades", lambda s: str(s["trades"])),
+        ("Wins / losses", lambda s: f"{s['wins']} / {s['losses']}"),
+        ("Win rate (%)", lambda s: f"{s['win_rate_pct']:.1f}"),
+        ("Max drawdown (%)", lambda s: f"{s['max_drawdown_pct']:.2f}"),
+        ("Total P&L ($)", lambda s: f"{s['total_pnl_usdt']:+,.2f}"),
+    ]
+    header = f"{'Metric':<20}" + "".join(f"{s['strategy']:>17}" for s in summaries)
+    print(header)
+    print("-" * len(header))
+    for label, fmt in rows:
+        print(f"{label:<20}" + "".join(f"{fmt(s):>17}" for s in summaries))
+    best = max(summaries, key=lambda s: s["total_return_pct"])
+    print(f"\nBest return: {best['strategy']} "
+          f"({best['total_return_pct']:+.2f}%)")
+    print("=" * len(header) + "\n")
+
+
 def load_config(path="config.yaml"):
     import yaml
 
@@ -163,12 +268,24 @@ def load_config(path="config.yaml"):
         return yaml.safe_load(fh)
 
 
+def _suffixed(path, strategy_name):
+    """Insert _<strategy> before the file extension, e.g. out.csv -> out_ema.csv."""
+    base, _, ext = path.rpartition(".")
+    return f"{base}_{strategy_name}.{ext}" if base else f"{path}_{strategy_name}"
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Backtest the EMA+RSI strategy.")
+    parser = argparse.ArgumentParser(
+        description="Backtest the EMA+RSI and RSI+MACD strategies.")
     parser.add_argument("--config", default="config.yaml")
     parser.add_argument("--symbol", default=None)
     parser.add_argument("--interval", default=None)
     parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("--strategy", default="ema", choices=STRATEGIES,
+                        help="Which variant to run (default: ema).")
+    parser.add_argument("--compare", action="store_true",
+                        help="Run both variants on the same klines and "
+                             "print a side-by-side comparison.")
     parser.add_argument("--save-trades", default=None,
                         help="Optional CSV path to save the trade list.")
     parser.add_argument("--save-summary", default=None,
@@ -176,8 +293,25 @@ def main():
     args = parser.parse_args()
 
     cfg = load_config(args.config)
+    if args.compare:
+        results = compare_backtests(cfg, symbol=args.symbol,
+                                    interval=args.interval, limit=args.limit)
+        print_comparison(results)
+        for summary, trades in results:
+            if args.save_trades is not None and not trades.empty:
+                path = _suffixed(args.save_trades, summary["strategy"])
+                trades.to_csv(path, index=False)
+                print(f"Trades ({summary['strategy']}) saved to {path}")
+            if args.save_summary is not None:
+                path = _suffixed(args.save_summary, summary["strategy"])
+                with open(path, "w", encoding="utf-8") as fh:
+                    json.dump(summary, fh, indent=2)
+                print(f"Summary ({summary['strategy']}) saved to {path}")
+        return
+
     summary, trades = run_backtest(cfg, symbol=args.symbol,
-                                   interval=args.interval, limit=args.limit)
+                                   interval=args.interval, limit=args.limit,
+                                   strategy_name=args.strategy)
     print_summary(summary)
     if args.save_trades is not None and not trades.empty:
         trades.to_csv(args.save_trades, index=False)

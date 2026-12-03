@@ -14,12 +14,30 @@ strategy:
   ema_fast: 12
   ema_slow: 26
   # RSI filter: only buy when RSI is below this (not overbought).
+  # 60 (not 70): on the 23 Oct – 2 Dec 2026 window this cut losing
+  # churn (18 -> 12 trades) and lost less than 70 did; the strategy
+  # still lost money in that window — see README "Backtest results".
   rsi_period: 14
-  rsi_overbought: 70
+  rsi_overbought: 60
 
   # Exits, in percent from the entry price.
   stop_loss_pct: 2.0
   take_profit_pct: 4.0
+
+  # RSI + MACD variant (python backtest.py --strategy rsi_macd /
+  # --compare). Same stop-loss / take-profit / sizing / fees as the
+  # EMA variant — only the signal logic differs.
+  rsi_macd:
+    macd_fast: 12
+    macd_slow: 26
+    macd_signal: 9
+    rsi_period: 14
+    # BUY only while RSI is inside this band: above oversold (not
+    # catching a falling knife) and below overbought (room to run).
+    rsi_oversold: 30
+    # SELL when RSI reaches this (momentum exhausted), as well as on
+    # a bearish MACD crossover.
+    rsi_overbought: 70
 
 risk:
   # Fraction of the available balance used for each single trade.
