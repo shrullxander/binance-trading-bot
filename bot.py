@@ -24,6 +24,7 @@ API keys are loaded from .env and are NEVER printed or logged.
 """
 
 import argparse
+import copy
 import csv
 import os
 import sys
@@ -33,7 +34,7 @@ from datetime import datetime, timezone
 from backtest import (STRATEGIES, compare_backtests, load_config,
                       print_comparison, print_summary, run_backtest)
 from market import DEFAULT_BASE_URL, get_klines, get_price, klines_to_df
-from strategy import add_indicators, add_signals
+from strategy import add_indicators, add_signals, trailing_stop_level
 
 LIVE_CONFIRM_PHRASE = "I UNDERSTAND THE RISK"
 
@@ -54,6 +55,11 @@ class TraderState:
         self.pos_pct = float(cfg["risk"]["position_size_pct"]) / 100.0
         self.sl_pct = float(cfg["strategy"]["stop_loss_pct"]) / 100.0
         self.tp_pct = float(cfg["strategy"]["take_profit_pct"]) / 100.0
+        self.trailing_pct = float(
+            cfg["strategy"].get("trailing_stop_pct", 0.0))
+        self.trailing_activation_pct = float(
+            cfg["strategy"].get("trailing_activation_pct", 2.0))
+        self.peak_price = 0.0  # highest price since entry; trails the stop
         self.max_daily_loss = (
             float(cfg["risk"]["max_daily_loss_pct"]) / 100.0 * self.start_balance
         )
@@ -70,6 +76,14 @@ class TraderState:
     def record_exit(self, pnl):
         day = self._today()
         self.daily_pnl[day] = self.daily_pnl.get(day, 0.0) + pnl
+
+    def trailing_stop(self):
+        """Current trailing stop price, or None if not armed/disabled."""
+        if self.qty <= 0:
+            return None
+        return trailing_stop_level(self.entry_price, self.peak_price,
+                                   self.trailing_pct,
+                                   self.trailing_activation_pct)
 
     def equity(self, price):
         return self.cash + self.qty * price
@@ -135,36 +149,31 @@ def run_paper(cfg, iterations=None, poll_seconds=None):
             now = datetime.now(timezone.utc).strftime("%H:%M:%S")
             action = "HOLD"
             if state.qty > 0:
+                # Trail the highest price seen since entry; the stop
+                # only moves up, never down. Exit checks run in the
+                # same order as the backtester: fixed stop-loss, then
+                # trailing stop, then take-profit, then signal.
+                state.peak_price = max(state.peak_price, price)
+                trail = state.trailing_stop()
+                exit_reason = None
                 if price <= state.entry_price * (1 - state.sl_pct):
-                    proceeds = state.qty * price * (1 - state.fee)
-                    pnl = proceeds - state.qty * state.entry_price * (1 + state.fee)
-                    state.cash += proceeds
-                    log_trade("SELL", price, state.qty, "stop-loss")
-                    state.record_exit(pnl)
-                    print(f"[{now}] SELL (stop-loss) {state.qty:.6f} @ ${price:,.2f} "
-                          f"| P&L ${pnl:+.2f} | cash ${state.cash:,.2f}")
-                    state.qty, state.entry_price = 0.0, 0.0
-                    action = "SELL stop-loss"
+                    exit_reason = "stop-loss"
+                elif trail is not None and price <= trail:
+                    exit_reason = "trailing-stop"
                 elif price >= state.entry_price * (1 + state.tp_pct):
-                    proceeds = state.qty * price * (1 - state.fee)
-                    pnl = proceeds - state.qty * state.entry_price * (1 + state.fee)
-                    state.cash += proceeds
-                    log_trade("SELL", price, state.qty, "take-profit")
-                    state.record_exit(pnl)
-                    print(f"[{now}] SELL (take-profit) {state.qty:.6f} @ ${price:,.2f} "
-                          f"| P&L ${pnl:+.2f} | cash ${state.cash:,.2f}")
-                    state.qty, state.entry_price = 0.0, 0.0
-                    action = "SELL take-profit"
+                    exit_reason = "take-profit"
                 elif signal == "SELL":
+                    exit_reason = "signal"
+                if exit_reason is not None:
                     proceeds = state.qty * price * (1 - state.fee)
                     pnl = proceeds - state.qty * state.entry_price * (1 + state.fee)
                     state.cash += proceeds
-                    log_trade("SELL", price, state.qty, "signal")
+                    log_trade("SELL", price, state.qty, exit_reason)
                     state.record_exit(pnl)
-                    print(f"[{now}] SELL (signal) {state.qty:.6f} @ ${price:,.2f} "
+                    print(f"[{now}] SELL ({exit_reason}) {state.qty:.6f} @ ${price:,.2f} "
                           f"| P&L ${pnl:+.2f} | cash ${state.cash:,.2f}")
-                    state.qty, state.entry_price = 0.0, 0.0
-                    action = "SELL signal"
+                    state.qty, state.entry_price, state.peak_price = 0.0, 0.0, 0.0
+                    action = f"SELL {exit_reason}"
             elif signal == "BUY":
                 if state.daily_loss_hit():
                     print(f"[{now}] BUY signal ignored: max daily loss reached.")
@@ -174,6 +183,7 @@ def run_paper(cfg, iterations=None, poll_seconds=None):
                     state.cash -= spend
                     state.qty = buy_qty
                     state.entry_price = price
+                    state.peak_price = price
                     state.trades += 1
                     log_trade("BUY", price, buy_qty, "signal")
                     print(f"[{now}] BUY {buy_qty:.6f} @ ${price:,.2f} "
@@ -301,9 +311,13 @@ def run_live(cfg):
 
             now = datetime.now(timezone.utc).strftime("%H:%M:%S")
             if state.qty > 0:
+                state.peak_price = max(state.peak_price, price)
+                trail = state.trailing_stop()
                 exit_now, reason = False, ""
                 if price <= state.entry_price * (1 - state.sl_pct):
                     exit_now, reason = True, "stop-loss"
+                elif trail is not None and price <= trail:
+                    exit_now, reason = True, "trailing-stop"
                 elif price >= state.entry_price * (1 + state.tp_pct):
                     exit_now, reason = True, "take-profit"
                 elif signal == "SELL":
@@ -318,7 +332,7 @@ def run_live(cfg):
                         state.record_exit(pnl)
                         print(f"[{now}] SOLD {filled:.6f} @ ${price:,.2f} "
                               f"({reason}) | P&L ${pnl:+.2f}")
-                        state.qty, state.entry_price = 0.0, 0.0
+                        state.qty, state.entry_price, state.peak_price = 0.0, 0.0, 0.0
             elif signal == "BUY":
                 if state.daily_loss_hit():
                     print(f"[{now}] BUY ignored: max daily loss reached.")
@@ -338,6 +352,7 @@ def run_live(cfg):
                             state.cash -= filled * price * (1 + state.fee)
                             state.qty = filled
                             state.entry_price = price
+                            state.peak_price = price
                             state.trades += 1
                             print(f"[{now}] BOUGHT {filled:.6f} @ ${price:,.2f} "
                                   f"| spent ${filled * price:,.2f}")
@@ -365,6 +380,8 @@ def main():
     p_back.add_argument("--compare", action="store_true",
                         help="Run both variants on the same klines and "
                              "print a side-by-side comparison.")
+    p_back.add_argument("--no-trailing-stop", action="store_true",
+                        help="Disable the trailing stop for this run.")
 
     p_paper = sub.add_parser("paper", help="Simulated live trading (default).")
     p_paper.add_argument("--config", default="config.yaml")
@@ -379,6 +396,9 @@ def main():
     cfg = load_config(args.config)
 
     if args.mode == "backtest":
+        if args.no_trailing_stop:
+            cfg = copy.deepcopy(cfg)
+            cfg["strategy"]["trailing_stop_pct"] = 0.0
         if args.compare:
             results = compare_backtests(cfg, symbol=args.symbol,
                                         interval=args.interval,

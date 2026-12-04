@@ -14,7 +14,10 @@ trading and live trading.
    SELL when MACD crosses back below its signal line OR RSI reaches the
         overbought level (momentum exhausted).
 
-Exits also happen on stop-loss / take-profit (handled by the caller).
+Exits also happen on stop-loss / take-profit (handled by the caller),
+or on the trailing stop: once the price has risen ``activation_pct``
+above the entry, the stop trails the highest price since entry by
+``trailing_stop_pct`` (see ``trailing_stop_level``).
 """
 
 import pandas as pd
@@ -109,6 +112,25 @@ def add_rsi_macd_signals(df, rsi_oversold=30, rsi_overbought=70):
     out.loc[bullish_cross & in_band, "signal"] = "BUY"
     out.loc[bearish_cross | (out["rsi"] >= rsi_overbought), "signal"] = "SELL"
     return out
+
+
+def trailing_stop_level(entry_price, peak_price, trailing_pct,
+                        activation_pct):
+    """Trailing stop price for a long position, or None if not armed.
+
+    ``trailing_pct`` / ``activation_pct`` are percents (1.0 = 1%), as
+    stored in config.yaml. The stop arms once ``peak_price`` (the
+    highest price since entry) is ``activation_pct`` above the entry;
+    it then sits ``trailing_pct`` below that peak, rising as the peak
+    rises and never moving down. Returns None when disabled
+    (``trailing_pct`` <= 0) or before activation — the caller still
+    applies the fixed stop-loss in that case.
+    """
+    if trailing_pct <= 0:
+        return None
+    if peak_price < entry_price * (1.0 + activation_pct / 100.0):
+        return None
+    return peak_price * (1.0 - trailing_pct / 100.0)
 
 
 def latest_signal(df):

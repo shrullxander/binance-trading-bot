@@ -28,8 +28,9 @@ with `backtest.py --compare`.
 - **EMA crossover + RSI filter** strategy, fully tunable in `config.yaml`
 - **RSI + MACD strategy variant** (`--strategy rsi_macd`) with a
   side-by-side backtest comparison (`--compare`) against the EMA default
-- **Risk controls**: stop-loss, take-profit, max position size per trade,
-  max daily loss halt, 0.1% taker fee accounted for in every simulation
+- **Risk controls**: stop-loss, take-profit, trailing stop-loss,
+  max position size per trade, max daily loss halt, 0.1% taker fee
+  accounted for in every simulation
 - **Live mode is triple-gated and OFF by default** — it cannot place a
   real order by accident (see [Live trading](#live-trading))
 - **Testnet-first**: live mode defaults to the Binance Spot Testnet,
@@ -70,6 +71,10 @@ python backtest.py --strategy rsi_macd
 # ...or compare both variants on the same fetched klines:
 python backtest.py --compare
 python bot.py backtest --compare
+# Run with the trailing stop disabled (compare with/without on the
+# same data — the summary also records the trailing-stop settings):
+python backtest.py --no-trailing-stop
+python bot.py backtest --no-trailing-stop
 ```
 
 With `--compare`, `--save-trades` / `--save-summary` write one file per
@@ -134,6 +139,8 @@ IP whitelist if your IP is static. The bot never prints or logs your keys.
 | `strategy.rsi_macd.rsi_overbought` | `70` | SELL when RSI reaches this; BUY only below it |
 | `strategy.stop_loss_pct` | `2.0` | Exit at −2% from entry |
 | `strategy.take_profit_pct` | `4.0` | Exit at +4% from entry |
+| `strategy.trailing_stop_pct` | `1.0` | Trailing stop distance below the peak since entry; `0` disables it |
+| `strategy.trailing_activation_pct` | `2.0` | Trailing stop arms only after the price rises this far above entry |
 | `risk.position_size_pct` | `10.0` | % of balance used per trade |
 | `risk.max_daily_loss_pct` | `2.0` | Halt new trades for the day past this loss |
 | `risk.fee_pct` | `0.1` | Taker fee applied in simulations |
@@ -166,6 +173,16 @@ Both variants share the same risk controls:
 
 - **Position size**: each buy uses `position_size_pct` of the available
   balance, so no single trade risks everything.
+- **Trailing stop-loss**: once the price has risen
+  `trailing_activation_pct` (default +2%) above the entry, the stop
+  trails the highest price since entry by `trailing_stop_pct`
+  (default 1%) — it only ever moves up, never down. The fixed
+  stop-loss still applies before activation (and below the trailing
+  stop once armed). Exit priority in the backtester is fixed
+  stop-loss, then trailing stop, then take-profit, then signal; in
+  paper/live mode the same order is checked against the live price.
+  Set `trailing_stop_pct: 0` (or run with `--no-trailing-stop`) to
+  disable it.
 - **Daily loss halt**: if realised losses in one UTC day reach
   `max_daily_loss_pct` of the starting balance, no new trades open until
   the next day.
@@ -230,6 +247,49 @@ update: `compute_rsi` returned 50 instead of 100 on a pure rally with
 zero down closes — see `strategy.py`. On this window the fix changes
 nothing, because the post-warm-up data always contains down closes;
 it only corrects the indicator itself.)
+
+### Trailing stop-loss — with vs without (2026-12-04)
+
+`python backtest.py --strategy <variant>` vs `--no-trailing-stop`,
+same fetched BTC/USDT 1h klines, starting balance $1,000, 0.1% taker
+fee, 2% stop-loss / 4% take-profit, 10% position size. Trailing stop:
+1% below the peak once the price is +2% above entry. Period
+24 Oct 16:00 → 4 Dec 03:00 UTC (EMA, 972 candles) and 25 Oct 01:00 →
+4 Dec 03:00 UTC (RSI + MACD, 963 candles).
+
+| Metric | EMA, no trailing | EMA, trailing | RSI + MACD, no trailing | RSI + MACD, trailing |
+|---|---:|---:|---:|---:|
+| Final balance | **$991.33 (−0.87%)** | **$988.48 (−1.15%)** | **$983.96 (−1.60%)** | **$982.14 (−1.79%)** |
+| Buy & hold | −34.50% | −34.50% | −35.05% | −35.05% |
+| Trades | 12 (2 wins / 10 losses) | 12 (2 wins / 10 losses) | 35 (7 wins / 28 losses) | 35 (9 wins / 26 losses) |
+| Win rate | 16.7% | 16.7% | 20.0% | 25.7% |
+| Max drawdown | −1.16% | −1.27% | −1.81% | −2.03% |
+| Trailing-stop exits | 0 | 1 | 0 | 6 |
+
+**Read this plainly: in this window the trailing stop made both
+variants slightly worse.** It did what it is supposed to do — it
+banked small wins (the RSI + MACD win rate rose 20.0% → 25.7%, with
+6 trailing-stop exits) — but in this choppy downtrend the trades it
+cut short were the ones that would have run further: the EMA trade of
+4 Nov exited at +1.1% via the trailing stop instead of +4% at the
+take-profit, and the RSI + MACD trailing exits replaced 2 take-profit
+and 4 signal exits. The trailing stop protects a gain once it exists;
+it cannot create one, and on this window the gains it protected were
+smaller than the upside it gave up. It stays enabled by default
+because the protection is the point on a real account (a +1% banked
+win beats a round-trip back to the stop-loss), but the numbers above
+are the evidence that it is not a free improvement — test it on
+another window before deciding it helps. Run any comparison yourself
+with `backtest.py --no-trailing-stop`.
+
+(Also fixed in this update: the backtest's equity curve lost a point
+whenever the max-daily-loss halt skipped a buy — the `continue` in
+the buy branch skipped the per-candle equity append, so every later
+point sat one candle early relative to its timestamp. The buy branch
+no longer uses `continue`; the equity curve now has exactly one point
+per candle plus the final cash point. On this window the halt never
+fires, so the fix changes no number above — the no-trailing EMA trade
+list is identical to the pre-fix run — it only corrects the curve.)
 
 ## Notes
 

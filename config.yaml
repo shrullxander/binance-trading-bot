@@ -24,6 +24,18 @@ strategy:
   stop_loss_pct: 2.0
   take_profit_pct: 4.0
 
+  # Trailing stop-loss: once the price has risen
+  # trailing_activation_pct above the entry, the stop trails the
+  # highest price since entry by trailing_stop_pct (checked against
+  # each candle's low in backtests, against the live price in
+  # paper/live mode). The fixed stop-loss above still applies before
+  # activation — and below the trailing stop once it is armed. The
+  # stop only ever moves up, never down. Set trailing_stop_pct: 0
+  # to disable (backtest.py --no-trailing-stop does the same for one
+  # run without editing this file).
+  trailing_stop_pct: 1.0
+  trailing_activation_pct: 2.0
+
   # RSI + MACD variant (python backtest.py --strategy rsi_macd /
   # --compare). Same stop-loss / take-profit / sizing / fees as the
   # EMA variant — only the signal logic differs.
