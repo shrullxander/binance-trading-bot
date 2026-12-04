@@ -302,6 +302,17 @@ list is identical to the pre-fix run — it only corrects the curve.)
 - Backtests use closed candles only and assume fills at the close
   (stop-loss / take-profit are checked against each candle's low/high).
   Real fills can differ (slippage, partial fills, downtime).
+- **Partial fills (fixed 2026-12-04):** a live market SELL can return
+  `executedQty` smaller than the requested quantity. The bot now keeps
+  the unfilled remainder as an open position (same entry price) and
+  retries selling it on the next poll (`pending_exit`); only a dust
+  remainder (below the minimum notional) is treated as closed. Before
+  this fix the position was reset to zero after any SELL, silently
+  orphaning the remaining coins on the exchange. Covered by
+  `test_partial_fill.py` (7 checks, no keys or network needed).
+  A market SELL on the Testnet almost always fills in full, so the
+  Testnet run only proves the bot works end-to-end with the new code;
+  the partial-fill logic itself is proven by the mock test.
 - The bot polls with REST requests (no websocket), so it is simple and
   robust, but it reacts at most once per poll interval.
 
@@ -310,6 +321,7 @@ list is identical to the pre-fix run — it only corrects the curve.)
 | File | Purpose |
 |---|---|
 | `bot.py` | CLI: `backtest` / `paper` / `live` modes |
+| `test_partial_fill.py` | Mock tests for the live partial-fill fix (no keys/network) |
 | `backtest.py` | Backtest engine (also runnable standalone); `--strategy` / `--compare` |
 | `strategy.py` | EMA + RSI and RSI + MACD indicators and signals |
 | `market.py` | Public Binance market-data helpers |

@@ -66,6 +66,10 @@ class TraderState:
         self.daily_pnl = {}
         self.trades = 0
         self.halted_today = None
+        # Set after a SELL only partly fills: the remainder is still held
+        # and must be sold on the next poll, even if the exit signal has
+        # flipped by then. Cleared when the position is fully closed.
+        self.pending_exit = False
 
     def _today(self):
         return datetime.now(timezone.utc).date().isoformat()
@@ -87,6 +91,38 @@ class TraderState:
 
     def equity(self, price):
         return self.cash + self.qty * price
+
+
+def apply_sell_fill(state, filled, price, min_notional, round_qty):
+    """Apply a SELL fill to the live position; return (remaining, pnl).
+
+    `filled` is the exchange-reported executedQty, which can be less
+    than the requested quantity when an order only partly fills.
+    The old code unconditionally reset the position to zero after any
+    SELL, so a partial fill silently orphaned the remaining coins:
+    they stayed on the exchange while the bot believed it held nothing.
+
+    A partial fill now keeps the position open at the remaining
+    quantity (same entry price and peak) and sets state.pending_exit,
+    so the remainder is sold on the next poll. A dust remainder
+    (rounds to zero, or worth less than the minimum notional) is
+    treated as fully closed. Realised P&L is booked on the filled
+    part only, in both cases.
+    """
+    filled = float(filled)
+    proceeds = filled * price * (1 - state.fee)
+    pnl = proceeds - filled * state.entry_price * (1 + state.fee)
+    state.cash += proceeds
+    state.record_exit(pnl)
+    remaining = round_qty(state.qty - filled)
+    if remaining <= 0 or remaining * price < min_notional:
+        state.qty, state.entry_price, state.peak_price = 0.0, 0.0, 0.0
+        state.pending_exit = False
+        remaining = 0.0
+    else:
+        state.qty = remaining
+        state.pending_exit = True
+    return remaining, pnl
 
 
 # --------------------------------------------------------------------------
@@ -280,8 +316,11 @@ def run_live(cfg):
             min_notional = float(f.get("minNotional", f.get("notional", 10.0)))
 
     def round_qty(qty):
-        # Round DOWN to the exchange step size.
-        return float(int(qty / step) * step)
+        # Round DOWN to the exchange step size. The +1e-9 rescues
+        # float noise (e.g. 0.3 - 0.2 = 0.09999999999999998) so a
+        # remainder that is exactly on a step boundary is not rounded
+        # down a whole step by mistake.
+        return float(int(qty / step + 1e-9) * step)
 
     def place_market(side, qty):
         qty = round_qty(qty)
@@ -322,17 +361,23 @@ def run_live(cfg):
                     exit_now, reason = True, "take-profit"
                 elif signal == "SELL":
                     exit_now, reason = True, "signal"
+                if state.pending_exit and not exit_now:
+                    # A previous SELL only partly filled: keep selling
+                    # the remainder even if the signal has flipped.
+                    exit_now, reason = True, "partial-fill-retry"
                 if exit_now:
                     order = place_market("SELL", state.qty)
                     if order:
                         filled = float(order.get("executedQty", state.qty))
-                        proceeds = filled * price * (1 - state.fee)
-                        pnl = proceeds - filled * state.entry_price * (1 + state.fee)
-                        state.cash += proceeds
-                        state.record_exit(pnl)
-                        print(f"[{now}] SOLD {filled:.6f} @ ${price:,.2f} "
-                              f"({reason}) | P&L ${pnl:+.2f}")
-                        state.qty, state.entry_price, state.peak_price = 0.0, 0.0, 0.0
+                        remaining, pnl = apply_sell_fill(
+                            state, filled, price, min_notional, round_qty)
+                        if remaining > 0:
+                            print(f"[{now}] PARTIAL FILL: sold {filled:.6f}, "
+                                  f"{remaining:.6f} left — retrying next poll "
+                                  f"({reason}) | P&L so far ${pnl:+.2f}")
+                        else:
+                            print(f"[{now}] SOLD {filled:.6f} @ ${price:,.2f} "
+                                  f"({reason}) | P&L ${pnl:+.2f}")
             elif signal == "BUY":
                 if state.daily_loss_hit():
                     print(f"[{now}] BUY ignored: max daily loss reached.")
