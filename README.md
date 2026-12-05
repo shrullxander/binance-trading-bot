@@ -28,6 +28,9 @@ with `backtest.py --compare`.
 - **EMA crossover + RSI filter** strategy, fully tunable in `config.yaml`
 - **RSI + MACD strategy variant** (`--strategy rsi_macd`) with a
   side-by-side backtest comparison (`--compare`) against the EMA default
+- **Multi-symbol backtests** (`--symbols BTCUSDT,ETHUSDT,SOLUSDT` or
+  the `symbols` list in `config.yaml`): one run per symbol, each with
+  the full starting balance, plus a combined total
 - **Risk controls**: stop-loss, take-profit, trailing stop-loss,
   max position size per trade, max daily loss halt, 0.1% taker fee
   accounted for in every simulation
@@ -66,15 +69,70 @@ buy-and-hold comparison. Options:
 ```bash
 python bot.py backtest --symbol ETHUSDT --interval 4h --limit 500
 python backtest.py --save-trades backtest_trades.csv --save-summary backtest_summary.json
+# Backtest several symbols at once (defaults to the `symbols` list
+# in config.yaml: BTCUSDT, ETHUSDT, SOLUSDT). Each symbol runs
+# independently with the full $1,000 starting balance; the table
+# ends with a TOTAL column (return on the combined capital) and a
+# best-symbol line. Paper/live mode still trade only `symbol`.
+python bot.py backtest --symbols BTCUSDT,ETHUSDT,SOLUSDT
+python backtest.py --symbols ETHUSDT,SOLUSDT --strategy rsi_macd
 # Run the RSI + MACD variant instead of the EMA default:
 python backtest.py --strategy rsi_macd
 # ...or compare both variants on the same fetched klines:
 python backtest.py --compare
 python bot.py backtest --compare
+# --compare also works per symbol with --symbols:
+python backtest.py --compare --symbols BTCUSDT,ETHUSDT
 # Run with the trailing stop disabled (compare with/without on the
 # same data — the summary also records the trailing-stop settings):
 python backtest.py --no-trailing-stop
 python bot.py backtest --no-trailing-stop
+
+### Multi-symbol backtest — BTC, ETH, SOL (2026-12-05)
+
+`python bot.py backtest` (defaults to the `symbols` list in
+`config.yaml`), real 1h klines from Binance public data, starting
+balance $1,000 per symbol, 0.1% taker fee, 2% stop-loss / 4%
+take-profit, 1% trailing stop after +2%, 10% position size. EMA
+period 25 Oct 16:00 → 5 Dec 02:00 UTC (971 candles); RSI + MACD
+period 26 Oct 01:00 → 5 Dec 02:00 UTC (962 candles).
+
+| Metric | BTCUSDT | ETHUSDT | SOLUSDT | TOTAL |
+|---|---:|---:|---:|---:|
+| **EMA — final balance** | **$987.91 (−1.21%)** | **$991.12 (−0.89%)** | **$991.46 (−0.85%)** | **$2,970.49 (−0.98%)** |
+| EMA — buy & hold | −45.53% | −41.14% | −44.88% | −43.85% (mean) |
+| EMA — trades | 13 (2 wins / 11 losses) | 10 (4 / 6) | 11 (4 / 7) | 34 (10 / 24) |
+| EMA — win rate / max DD | 15.4% / −1.27% | 40.0% / −1.00% | 36.4% / −1.05% | 29.4% / −1.27% (worst) |
+| **RSI + MACD — final balance** | **$982.98 (−1.70%)** | **$973.71 (−2.63%)** | **$980.09 (−1.99%)** | **$2,936.78 (−2.11%)** |
+| RSI + MACD — buy & hold | −44.81% | −40.07% | −44.39% | −43.09% (mean) |
+| RSI + MACD — trades | 34 (9 / 25) | 34 (11 / 23) | 41 (14 / 27) | 109 (34 / 75) |
+| RSI + MACD — win rate / max DD | 26.5% / −2.01% | 32.4% / −2.75% | 34.1% / −2.06% | 31.2% / −2.75% (worst) |
+
+**Read this plainly: adding symbols did not fix the strategy —
+all three symbols lose money with both variants in this window.**
+The loss is smallest on SOL with EMA (−0.85%) and worst on ETH
+with RSI + MACD (−2.63%). The one consistent pattern is the same
+as before: every variant loses far less than buying and holding
+through the same downtrend (−40% to −46%), because the stop-loss
+keeps cutting losers short — but cutting losers short is not the
+same as winning. The TOTAL columns are the return on $3,000 of
+combined capital ($1,000 per symbol, not a split); the RSI + MACD
+variant again trades 3x as often for a worse result. Nothing here
+justifies live trading.
+
+(Also fixed in this update: the backtester used to include the
+still-forming last candle — Binance returns the current hour's
+in-progress candle as the final kline, with a close price that
+keeps moving — while paper/live mode already skipped it
+(`df.iloc[:-1]`). Fresh backtest fetches now drop that candle
+(`market.drop_forming_candle`), so every run only ever sees closed
+candles. On this window the fix changes no strategy P&L (no trade
+fired on the forming candle: BTC stays $987.91 / −1.21%), but it
+does change the buy-and-hold figures — BTC −45.01% → −45.53%,
+ETH −40.83% → −41.14%, SOL −44.05% → −44.88% — and the candle
+count 972 → 971. The earlier result sections above were measured
+with the forming candle included, so their buy-and-hold numbers
+are very slightly flattered; the strategy returns are unaffected.)
 ```
 
 With `--compare`, `--save-trades` / `--save-summary` write one file per
@@ -124,7 +182,8 @@ IP whitelist if your IP is static. The bot never prints or logs your keys.
 
 | Setting | Default | What it does |
 |---|---|---|
-| `symbol` | `BTCUSDT` | Spot pair to trade |
+| `symbol` | `BTCUSDT` | Spot pair to trade (paper/live mode) |
+| `symbols` | `[BTCUSDT, ETHUSDT, SOLUSDT]` | Symbols a backtest covers by default; `--symbols` / `--symbol` override it |
 | `interval` | `1h` | Candle size (`1m 5m 15m 1h 4h 1d` …) |
 | `limit` | `1000` | Candles fetched for backtest / warm-up |
 | `strategy.ema_fast` | `12` | Fast EMA period |
@@ -322,7 +381,8 @@ list is identical to the pre-fix run — it only corrects the curve.)
 |---|---|
 | `bot.py` | CLI: `backtest` / `paper` / `live` modes |
 | `test_partial_fill.py` | Mock tests for the live partial-fill fix (no keys/network) |
-| `backtest.py` | Backtest engine (also runnable standalone); `--strategy` / `--compare` |
+| `test_multi_symbol.py` | Offline tests for multi-symbol backtests + the forming-candle fix (no keys/network) |
+| `backtest.py` | Backtest engine (also runnable standalone); `--strategy` / `--compare` / `--symbols` |
 | `strategy.py` | EMA + RSI and RSI + MACD indicators and signals |
 | `market.py` | Public Binance market-data helpers |
 | `config.yaml` | All strategy, risk and account settings |

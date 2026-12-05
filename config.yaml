@@ -3,7 +3,16 @@
 # keys live in .env (see .env.example).
 
 # Market to trade (Binance Spot symbol) and candle size.
+# `symbol` is what paper/live mode trade. `symbols` is the list a
+# backtest covers by default (python backtest.py / bot.py backtest):
+# one independent run per symbol, each with the full starting
+# balance, plus a combined total. Override on the command line with
+# --symbols BTCUSDT,ETHUSDT (or --symbol for a single symbol).
 symbol: BTCUSDT
+symbols:
+  - BTCUSDT
+  - ETHUSDT
+  - SOLUSDT
 interval: 1h
 # How many historical candles to fetch for backtests / indicator warm-up.
 limit: 1000

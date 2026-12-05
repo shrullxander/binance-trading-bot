@@ -7,9 +7,34 @@ data endpoint is the default here. Any other Binance-compatible base
 URL can be passed in (e.g. https://api.binance.us).
 """
 
+from datetime import datetime, timezone
+
 import requests
 
 DEFAULT_BASE_URL = "https://data-api.binance.vision"
+
+
+def drop_forming_candle(df):
+    """Drop the last row when it is the still-forming candle.
+
+    Binance's klines endpoint returns the current interval's candle
+    as the last row, with a close_time still in the future and a
+    close price that keeps moving. Treating it as a closed candle
+    (the backtester used to do exactly that) lets a half-formed
+    price decide the final exit and the buy-and-hold figure, and it
+    disagrees with paper/live mode, which already skip it
+    (``df.iloc[:-1]``). Only drops when the last close_time is in
+    the future — a fully historical frame is returned untouched —
+    so callers that pass in their own closed candles are unaffected.
+    """
+    import pandas as pd
+
+    if df.empty or "close_time" not in df.columns:
+        return df
+    last_close = pd.to_datetime(df["close_time"].iloc[-1], utc=True)
+    if last_close > datetime.now(timezone.utc):
+        return df.iloc[:-1]
+    return df
 
 
 def get_klines(symbol, interval, limit=1000, base_url=DEFAULT_BASE_URL):

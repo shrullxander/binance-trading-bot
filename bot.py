@@ -32,7 +32,9 @@ import time
 from datetime import datetime, timezone
 
 from backtest import (STRATEGIES, compare_backtests, load_config,
-                      print_comparison, print_summary, run_backtest)
+                      print_comparison, print_multi_symbol, print_summary,
+                      resolve_symbols, run_backtest,
+                      run_multi_symbol_backtest)
 from market import DEFAULT_BASE_URL, get_klines, get_price, klines_to_df
 from strategy import add_indicators, add_signals, trailing_stop_level
 
@@ -417,7 +419,12 @@ def main():
 
     p_back = sub.add_parser("backtest", help="Historical simulation (no keys).")
     p_back.add_argument("--config", default="config.yaml")
-    p_back.add_argument("--symbol", default=None)
+    p_back.add_argument("--symbol", default=None,
+                        help="Single symbol (default: config symbol).")
+    p_back.add_argument("--symbols", default=None,
+                        help="Comma-separated symbols to backtest, e.g. "
+                             "BTCUSDT,ETHUSDT,SOLUSDT (default: config "
+                             "symbols list).")
     p_back.add_argument("--interval", default=None)
     p_back.add_argument("--limit", type=int, default=None)
     p_back.add_argument("--strategy", default="ema", choices=STRATEGIES,
@@ -444,13 +451,21 @@ def main():
         if args.no_trailing_stop:
             cfg = copy.deepcopy(cfg)
             cfg["strategy"]["trailing_stop_pct"] = 0.0
+        symbols = resolve_symbols(cfg, args.symbols, args.symbol)
         if args.compare:
-            results = compare_backtests(cfg, symbol=args.symbol,
-                                        interval=args.interval,
-                                        limit=args.limit)
-            print_comparison(results)
+            for symbol in symbols:
+                results = compare_backtests(cfg, symbol=symbol,
+                                            interval=args.interval,
+                                            limit=args.limit)
+                print_comparison(results)
             return 0
-        summary, _ = run_backtest(cfg, symbol=args.symbol,
+        if len(symbols) > 1:
+            results, aggregate = run_multi_symbol_backtest(
+                cfg, symbols=symbols, interval=args.interval,
+                limit=args.limit, strategy_name=args.strategy)
+            print_multi_symbol(results, aggregate)
+            return 0
+        summary, _ = run_backtest(cfg, symbol=symbols[0],
                                   interval=args.interval, limit=args.limit,
                                   strategy_name=args.strategy)
         print_summary(summary)

@@ -7,11 +7,18 @@ and a max-daily-loss halt.
 
 Run standalone:
     python backtest.py [--config config.yaml] [--symbol BTCUSDT]
+                       [--symbols BTCUSDT,ETHUSDT,SOLUSDT]
                        [--interval 1h] [--limit 1000]
                        [--strategy ema|rsi_macd] [--compare]
                        [--no-trailing-stop]
 
-Or import run_backtest() / compare_backtests() from bot.py.
+Or import run_backtest() / compare_backtests() /
+run_multi_symbol_backtest() from bot.py.
+
+--symbols runs one backtest per symbol (each with the full starting
+balance) and prints a per-symbol table plus a combined total; it
+defaults to config.yaml's `symbols` list when given there. A single
+--symbol still runs the classic one-symbol backtest.
 
 --strategy picks one variant (default: ema, the original behaviour).
 --compare runs BOTH variants on the same fetched klines and prints a
@@ -30,7 +37,8 @@ from datetime import datetime, timezone
 
 import pandas as pd
 
-from market import DEFAULT_BASE_URL, get_klines, klines_to_df
+from market import (DEFAULT_BASE_URL, drop_forming_candle, get_klines,
+                    klines_to_df)
 from strategy import (add_indicators, add_rsi_macd_indicators,
                       add_rsi_macd_signals, add_signals,
                       trailing_stop_level)
@@ -93,7 +101,10 @@ def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None,
 
     if df is None:
         raw = get_klines(symbol, interval, limit=limit, base_url=base_url)
-        df = klines_to_df(raw)
+        # The last fetched kline is the still-forming candle (its
+        # close_time is in the future); drop it so the backtest only
+        # ever sees closed candles, like paper/live mode do.
+        df = drop_forming_candle(klines_to_df(raw))
     df, warmup = _apply_strategy(df, cfg, strategy_name)
     # Warm-up: indicators need history before signals are meaningful.
     df = df.iloc[warmup:]
@@ -248,7 +259,7 @@ def compare_backtests(cfg, symbol=None, interval=None, limit=None,
     limit = limit or cfg.get("limit", 1000)
     base_url = base_url or cfg.get("binance", {}).get("base_url", DEFAULT_BASE_URL)
     raw = get_klines(symbol, interval, limit=limit, base_url=base_url)
-    df = klines_to_df(raw)
+    df = drop_forming_candle(klines_to_df(raw))
     results = []
     for name in STRATEGIES:
         # Fresh copy per variant: _apply_strategy adds different columns.
@@ -296,6 +307,160 @@ def print_comparison(results):
     print("=" * len(header) + "\n")
 
 
+# --------------------------------------------------------------------------
+# Multi-symbol backtests
+# --------------------------------------------------------------------------
+def parse_symbols(value):
+    """Parse a comma-separated --symbols value into a deduped list.
+
+    Symbols are upper-cased; blanks and repeats are dropped. Raises
+    ValueError when nothing usable remains.
+    """
+    if value is None:
+        return None
+    symbols = []
+    for part in str(value).split(","):
+        sym = part.strip().upper()
+        if sym and sym not in symbols:
+            symbols.append(sym)
+    if not symbols:
+        raise ValueError("--symbols needs at least one symbol, "
+                         "e.g. --symbols BTCUSDT,ETHUSDT")
+    return symbols
+
+
+def resolve_symbols(cfg, symbols_arg=None, symbol_arg=None):
+    """Which symbols a backtest run covers, in priority order:
+
+    1. --symbols (comma-separated, overrides everything)
+    2. --symbol (a single symbol)
+    3. config.yaml `symbols` list (string or list)
+    4. config.yaml `symbol` (the single-symbol default)
+
+    Paper and live mode ignore this entirely — they still trade only
+    config `symbol`.
+    """
+    if symbols_arg:
+        return parse_symbols(symbols_arg)
+    if symbol_arg:
+        return [symbol_arg.strip().upper()]
+    configured = cfg.get("symbols")
+    if configured:
+        if isinstance(configured, str):
+            return parse_symbols(configured)
+        symbols = []
+        for item in configured:
+            sym = str(item).strip().upper()
+            if sym and sym not in symbols:
+                symbols.append(sym)
+        if symbols:
+            return symbols
+    return [str(cfg["symbol"]).strip().upper()]
+
+
+def aggregate_summaries(summaries):
+    """Combine per-symbol summaries into one portfolio view.
+
+    Each symbol was backtested independently with the FULL starting
+    balance (not a split of it), so the aggregate starting balance
+    is n x the per-symbol one — the total return is the return on
+    that combined capital. Buy & hold is the plain mean of the
+    per-symbol figures, and max drawdown is the worst single-symbol
+    drawdown (the combined equity curve is not tracked, so no
+    portfolio-level drawdown is claimed).
+    """
+    n = len(summaries)
+    starting = sum(s["starting_balance_usdt"] for s in summaries)
+    final = sum(s["final_balance_usdt"] for s in summaries)
+    trades = sum(s["trades"] for s in summaries)
+    wins = sum(s["wins"] for s in summaries)
+    losses = sum(s["losses"] for s in summaries)
+    return {
+        "symbols": [s["symbol"] for s in summaries],
+        "strategy": summaries[0]["strategy"],
+        "interval": summaries[0]["interval"],
+        "candles": sum(s["candles"] for s in summaries),
+        "period_start": min(s["period_start"] for s in summaries),
+        "starting_balance_usdt": starting,
+        "final_balance_usdt": round(final, 2),
+        "total_return_pct": round((final / starting - 1.0) * 100.0, 2),
+        "buy_and_hold_pct": round(
+            sum(s["buy_and_hold_pct"] for s in summaries) / n, 2),
+        "trades": trades,
+        "wins": wins,
+        "losses": losses,
+        "win_rate_pct": round(100.0 * wins / trades, 2) if trades else 0.0,
+        # Worst single-symbol drawdown (see docstring).
+        "max_drawdown_pct": min(s["max_drawdown_pct"] for s in summaries),
+        "total_pnl_usdt": round(final - starting, 2),
+    }
+
+
+def run_multi_symbol_backtest(cfg, symbols=None, interval=None, limit=None,
+                              base_url=None, strategy_name="ema"):
+    """Run one backtest per symbol; return (results, aggregate).
+
+    ``results`` is a list of (summary, trades) in ``symbols`` order;
+    ``aggregate`` is the combined view from aggregate_summaries().
+    Each symbol fetches its own klines and runs with the full
+    starting balance, so per-symbol numbers stay directly comparable
+    with a single-symbol run.
+    """
+    interval = interval or cfg["interval"]
+    limit = limit or cfg.get("limit", 1000)
+    base_url = base_url or cfg.get("binance", {}).get("base_url", DEFAULT_BASE_URL)
+    if symbols is None:
+        symbols = resolve_symbols(cfg)
+    elif isinstance(symbols, str):
+        symbols = parse_symbols(symbols)
+    results = []
+    for symbol in symbols:
+        summary, trades = run_backtest(cfg, symbol=symbol, interval=interval,
+                                       limit=limit, base_url=base_url,
+                                       strategy_name=strategy_name)
+        results.append((summary, trades))
+    return results, aggregate_summaries([s for s, _ in results])
+
+
+def print_multi_symbol(results, aggregate):
+    """Print a per-symbol table plus the combined total."""
+    summaries = [s for s, _ in results]
+    first = summaries[0]
+    print(f"\n===== Multi-symbol backtest [{first['strategy']}]: "
+          f"{first['interval']} =====")
+    print("Each symbol ran independently with the full starting "
+          f"balance (${first['starting_balance_usdt']:,.2f}); the TOTAL "
+          "column sums them, so it is the return on "
+          f"${aggregate['starting_balance_usdt']:,.2f} combined capital.")
+    print("Buy & hold (total) is the mean of the per-symbol figures; "
+          "max drawdown (total) is the worst single-symbol drawdown.")
+    rows = [
+        ("Candles", lambda s: str(s["candles"])),
+        ("Period start",
+         lambda s: s["period_start"][:16].replace("T", " ")),
+        ("Final balance ($)", lambda s: f"{s['final_balance_usdt']:,.2f}"),
+        ("Total return (%)", lambda s: f"{s['total_return_pct']:+.2f}"),
+        ("Buy & hold (%)", lambda s: f"{s['buy_and_hold_pct']:+.2f}"),
+        ("Trades", lambda s: str(s["trades"])),
+        ("Wins / losses", lambda s: f"{s['wins']} / {s['losses']}"),
+        ("Win rate (%)", lambda s: f"{s['win_rate_pct']:.1f}"),
+        ("Max drawdown (%)", lambda s: f"{s['max_drawdown_pct']:.2f}"),
+        ("Total P&L ($)", lambda s: f"{s['total_pnl_usdt']:+,.2f}"),
+    ]
+    cols = summaries + [aggregate]
+    header = (f"{'Metric':<20}"
+              + "".join(f"{c['symbol'] if 'symbol' in c else 'TOTAL':>17}"
+                        for c in cols))
+    print(header)
+    print("-" * len(header))
+    for label, fmt in rows:
+        print(f"{label:<20}" + "".join(f"{fmt(c):>17}" for c in cols))
+    best = max(summaries, key=lambda s: s["total_return_pct"])
+    print(f"\nBest symbol: {best['symbol']} "
+          f"({best['total_return_pct']:+.2f}%)")
+    print("=" * len(header) + "\n")
+
+
 def load_config(path="config.yaml"):
     import yaml
 
@@ -309,48 +474,105 @@ def _suffixed(path, strategy_name):
     return f"{base}_{strategy_name}.{ext}" if base else f"{path}_{strategy_name}"
 
 
+def _suffixed_symbol(path, symbol, strategy_name=None):
+    """Insert _<symbol> (and optionally _<strategy>) before the
+    extension, e.g. out.csv -> out_BTCUSDT_ema.csv."""
+    base, _, ext = path.rpartition(".")
+    suffix = f"_{symbol}" + (f"_{strategy_name}" if strategy_name else "")
+    return f"{base}{suffix}.{ext}" if base else f"{path}{suffix}"
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Backtest the EMA+RSI and RSI+MACD strategies.")
     parser.add_argument("--config", default="config.yaml")
-    parser.add_argument("--symbol", default=None)
+    parser.add_argument("--symbol", default=None,
+                        help="Single symbol (default: config symbol).")
+    parser.add_argument("--symbols", default=None,
+                        help="Comma-separated symbols to backtest, e.g. "
+                             "BTCUSDT,ETHUSDT,SOLUSDT (overrides --symbol "
+                             "and config symbols).")
     parser.add_argument("--interval", default=None)
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--strategy", default="ema", choices=STRATEGIES,
                         help="Which variant to run (default: ema).")
     parser.add_argument("--compare", action="store_true",
                         help="Run both variants on the same klines and "
-                             "print a side-by-side comparison.")
+                             "print a side-by-side comparison "
+                             "(per symbol when --symbols is given).")
     parser.add_argument("--no-trailing-stop", action="store_true",
                         help="Disable the trailing stop for this run "
                              "(compare with/without on the same data).")
     parser.add_argument("--save-trades", default=None,
-                        help="Optional CSV path to save the trade list.")
+                        help="Optional CSV path to save the trade list "
+                             "(one file per symbol / variant).")
     parser.add_argument("--save-summary", default=None,
-                        help="Optional JSON path to save the summary.")
+                        help="Optional JSON path to save the summary "
+                             "(one file per symbol / variant).")
     args = parser.parse_args()
 
     cfg = load_config(args.config)
     if args.no_trailing_stop:
         cfg = copy.deepcopy(cfg)
         cfg["strategy"]["trailing_stop_pct"] = 0.0
+    symbols = resolve_symbols(cfg, args.symbols, args.symbol)
     if args.compare:
-        results = compare_backtests(cfg, symbol=args.symbol,
-                                    interval=args.interval, limit=args.limit)
-        print_comparison(results)
-        for summary, trades in results:
-            if args.save_trades is not None and not trades.empty:
-                path = _suffixed(args.save_trades, summary["strategy"])
-                trades.to_csv(path, index=False)
-                print(f"Trades ({summary['strategy']}) saved to {path}")
-            if args.save_summary is not None:
-                path = _suffixed(args.save_summary, summary["strategy"])
-                with open(path, "w", encoding="utf-8") as fh:
-                    json.dump(summary, fh, indent=2)
-                print(f"Summary ({summary['strategy']}) saved to {path}")
+        for symbol in symbols:
+            results = compare_backtests(cfg, symbol=symbol,
+                                        interval=args.interval,
+                                        limit=args.limit)
+            print_comparison(results)
+            for summary, trades in results:
+                if args.save_trades is not None and not trades.empty:
+                    # One symbol keeps the old names (trades_ema.csv);
+                    # several symbols get the symbol in the name.
+                    if len(symbols) == 1:
+                        path = _suffixed(args.save_trades,
+                                         summary["strategy"])
+                    else:
+                        path = _suffixed_symbol(args.save_trades, symbol,
+                                                summary["strategy"])
+                    trades.to_csv(path, index=False)
+                    print(f"Trades ({symbol}, {summary['strategy']}) "
+                          f"saved to {path}")
+                if args.save_summary is not None:
+                    if len(symbols) == 1:
+                        path = _suffixed(args.save_summary,
+                                         summary["strategy"])
+                    else:
+                        path = _suffixed_symbol(args.save_summary, symbol,
+                                                summary["strategy"])
+                    with open(path, "w", encoding="utf-8") as fh:
+                        json.dump(summary, fh, indent=2)
+                    print(f"Summary ({symbol}, {summary['strategy']}) "
+                          f"saved to {path}")
         return
 
-    summary, trades = run_backtest(cfg, symbol=args.symbol,
+    if len(symbols) > 1:
+        results, aggregate = run_multi_symbol_backtest(
+            cfg, symbols=symbols, interval=args.interval, limit=args.limit,
+            strategy_name=args.strategy)
+        print_multi_symbol(results, aggregate)
+        for summary, trades in results:
+            if args.save_trades is not None and not trades.empty:
+                path = _suffixed_symbol(args.save_trades, summary["symbol"],
+                                        summary["strategy"])
+                trades.to_csv(path, index=False)
+                print(f"Trades ({summary['symbol']}) saved to {path}")
+            if args.save_summary is not None:
+                path = _suffixed_symbol(args.save_summary, summary["symbol"],
+                                        summary["strategy"])
+                with open(path, "w", encoding="utf-8") as fh:
+                    json.dump(summary, fh, indent=2)
+                print(f"Summary ({summary['symbol']}) saved to {path}")
+        if args.save_summary is not None:
+            path = _suffixed(args.save_summary, "multi")
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(aggregate, fh, indent=2)
+            print(f"Aggregate summary saved to {path}")
+        return
+
+    summary, trades = run_backtest(cfg, symbol=symbols[0],
                                    interval=args.interval, limit=args.limit,
                                    strategy_name=args.strategy)
     print_summary(summary)

@@ -1,0 +1,191 @@
+"""Tests for multi-symbol backtests + the forming-candle fix.
+
+No network, no API keys: symbol resolution, aggregation and the
+forming-candle drop are checked on synthetic data, and run_backtest
+is exercised on fabricated klines passed in as a DataFrame.
+Run:  python test_multi_symbol.py
+"""
+
+import random
+import sys
+from datetime import datetime, timedelta, timezone
+
+import pandas as pd
+
+from backtest import (aggregate_summaries, parse_symbols, resolve_symbols,
+                      run_backtest)
+from market import drop_forming_candle, klines_to_df
+
+failures = 0
+
+
+def check(name, cond, detail=""):
+    global failures
+    status = "PASS" if cond else "FAIL"
+    print(f"[{status}] {name}" + (f" — {detail}" if detail and not cond else ""))
+    if not cond:
+        failures += 1
+
+
+# --------------------------------------------------------------------------
+# Symbol parsing / resolution
+# --------------------------------------------------------------------------
+def test_parse_symbols():
+    check("parse: comma list upper-cased",
+          parse_symbols("btcusdt,ETHUSDT") == ["BTCUSDT", "ETHUSDT"])
+    check("parse: blanks and dupes dropped",
+          parse_symbols(" BTCUSDT , ,ETHUSDT,BTCUSDT ") == ["BTCUSDT", "ETHUSDT"])
+    check("parse: single symbol",
+          parse_symbols("solusdt") == ["SOLUSDT"])
+    check("parse: None returns None", parse_symbols(None) is None)
+    try:
+        parse_symbols(" , ,")
+        check("parse: empty raises ValueError", False, "no exception")
+    except ValueError:
+        check("parse: empty raises ValueError", True)
+
+
+def test_resolve_symbols():
+    cfg = {"symbol": "BTCUSDT",
+           "symbols": ["BTCUSDT", "ETHUSDT", "SOLUSDT"]}
+    check("resolve: --symbols wins over everything",
+          resolve_symbols(cfg, "XRPUSDT", "ETHUSDT") == ["XRPUSDT"])
+    check("resolve: --symbol wins over config list",
+          resolve_symbols(cfg, None, "ethusdt") == ["ETHUSDT"])
+    check("resolve: config symbols list used by default",
+          resolve_symbols(cfg) == ["BTCUSDT", "ETHUSDT", "SOLUSDT"])
+    check("resolve: falls back to config symbol when no list",
+          resolve_symbols({"symbol": "DOGEUSDT"}) == ["DOGEUSDT"])
+    check("resolve: string config list is parsed",
+          resolve_symbols({"symbol": "BTCUSDT",
+                           "symbols": "ETHUSDT, SOLUSDT"})
+          == ["ETHUSDT", "SOLUSDT"])
+
+
+# --------------------------------------------------------------------------
+# Aggregation math
+# --------------------------------------------------------------------------
+def test_aggregate_summaries():
+    summaries = [
+        {"symbol": "BTCUSDT", "strategy": "ema", "interval": "1h",
+         "candles": 972, "period_start": "2026-10-25T16:00:00+00:00",
+         "starting_balance_usdt": 1000.0, "final_balance_usdt": 990.0,
+         "total_return_pct": -1.0, "buy_and_hold_pct": -40.0,
+         "trades": 10, "wins": 4, "losses": 6, "win_rate_pct": 40.0,
+         "max_drawdown_pct": -1.2, "total_pnl_usdt": -10.0},
+        {"symbol": "ETHUSDT", "strategy": "ema", "interval": "1h",
+         "candles": 972, "period_start": "2026-10-25T16:00:00+00:00",
+         "starting_balance_usdt": 1000.0, "final_balance_usdt": 980.0,
+         "total_return_pct": -2.0, "buy_and_hold_pct": -30.0,
+         "trades": 8, "wins": 2, "losses": 6, "win_rate_pct": 25.0,
+         "max_drawdown_pct": -2.5, "total_pnl_usdt": -20.0},
+    ]
+    agg = aggregate_summaries(summaries)
+    check("aggregate: candles summed",
+          agg["candles"] == 1944, f"got {agg['candles']}")
+    check("aggregate: period start is the earliest",
+          agg["period_start"] == "2026-10-25T16:00:00+00:00")
+    check("aggregate: starting is n x per-symbol",
+          agg["starting_balance_usdt"] == 2000.0)
+    check("aggregate: final is the sum",
+          agg["final_balance_usdt"] == 1970.0)
+    check("aggregate: total return on combined capital",
+          agg["total_return_pct"] == -1.5, f"got {agg['total_return_pct']}")
+    check("aggregate: buy & hold is the mean",
+          agg["buy_and_hold_pct"] == -35.0)
+    check("aggregate: trades/wins/losses summed",
+          (agg["trades"], agg["wins"], agg["losses"]) == (18, 6, 12))
+    check("aggregate: win rate recomputed on totals",
+          agg["win_rate_pct"] == 33.33, f"got {agg['win_rate_pct']}")
+    check("aggregate: drawdown is the worst single-symbol one",
+          agg["max_drawdown_pct"] == -2.5)
+
+
+# --------------------------------------------------------------------------
+# Forming-candle fix
+# --------------------------------------------------------------------------
+def make_raw_klines(n, start, step_hours=1, last_open_in_future=False):
+    """Fabricate Binance-style raw klines with a choppy price path."""
+    rng = random.Random(42)
+    price = 100.0
+    rows = []
+    for i in range(n):
+        open_time = start + timedelta(hours=i * step_hours)
+        close_time = open_time + timedelta(hours=step_hours,
+                                           milliseconds=-1)
+        if last_open_in_future and i == n - 1:
+            open_time = datetime.now(timezone.utc).replace(
+                minute=0, second=0, microsecond=0)
+            close_time = open_time + timedelta(hours=1, milliseconds=-1)
+        price *= 1.0 + rng.uniform(-0.02, 0.022)
+        close = price
+        rows.append([
+            int(open_time.timestamp() * 1000),
+            f"{close * 0.999:.2f}", f"{close * 1.005:.2f}",
+            f"{close * 0.995:.2f}", f"{close:.2f}", "10.0",
+            int(close_time.timestamp() * 1000),
+            "1000.0", 50, "5.0", "500.0", "0",
+        ])
+    return rows
+
+
+def test_drop_forming_candle():
+    start = datetime(2026, 11, 1, tzinfo=timezone.utc)
+    df = klines_to_df(make_raw_klines(10, start))
+    check("drop: all-closed frame untouched",
+          len(drop_forming_candle(df)) == 10)
+    df2 = klines_to_df(make_raw_klines(10, start, last_open_in_future=True))
+    dropped = drop_forming_candle(df2)
+    check("drop: forming last candle removed",
+          len(dropped) == 9, f"got {len(dropped)}")
+    check("drop: kept rows end at the last closed candle",
+          dropped.index[-1] == df2.index[-2])
+    check("drop: empty frame returned as-is",
+          drop_forming_candle(df.iloc[0:0]).empty)
+
+
+def test_run_backtest_on_synthetic_df():
+    """run_backtest with a passed-in df uses it as-is (no fetch, and
+    the forming-candle drop only applies to freshly fetched data)."""
+    start = datetime(2026, 11, 1, tzinfo=timezone.utc)
+    df = klines_to_df(make_raw_klines(60, start))
+    cfg = {
+        "symbol": "TESTUSDT", "interval": "1h", "limit": 1000,
+        "account": {"starting_balance_usdt": 1000.0},
+        "risk": {"fee_pct": 0.1, "position_size_pct": 10.0,
+                 "max_daily_loss_pct": 2.0},
+        "strategy": {"ema_fast": 12, "ema_slow": 26, "rsi_period": 14,
+                     "rsi_overbought": 60, "stop_loss_pct": 2.0,
+                     "take_profit_pct": 4.0, "trailing_stop_pct": 1.0,
+                     "trailing_activation_pct": 2.0,
+                     "rsi_macd": {"macd_fast": 12, "macd_slow": 26,
+                                  "macd_signal": 9, "rsi_period": 14,
+                                  "rsi_oversold": 30,
+                                  "rsi_overbought": 70}},
+    }
+    summary, trades = run_backtest(cfg, df=df)
+    # EMA warm-up is max(26, 14) + 2 = 28 candles.
+    check("backtest: warm-up candles dropped",
+          summary["candles"] == 60 - 28, f"got {summary['candles']}")
+    check("backtest: period ends at the last passed candle",
+          summary["period_end"].startswith("2026-11-03T11:00"),
+          summary["period_end"])
+    check("backtest: symbol carried through",
+          summary["symbol"] == "TESTUSDT")
+    check("backtest: starting balance honoured",
+          summary["starting_balance_usdt"] == 1000.0)
+    check("backtest: trades is a DataFrame",
+          isinstance(trades, pd.DataFrame))
+
+
+if __name__ == "__main__":
+    test_parse_symbols()
+    test_resolve_symbols()
+    test_aggregate_summaries()
+    test_drop_forming_candle()
+    test_run_backtest_on_synthetic_df()
+    total = 27
+    print(f"\n{total - failures}/{total} checks passed"
+          if failures == 0 else
+          f"\n{total - failures}/{total} passed, {failures} FAILED")
+    sys.exit(1 if failures else 0)
