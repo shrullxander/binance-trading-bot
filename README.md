@@ -31,6 +31,11 @@ with `backtest.py --compare`.
 - **Multi-symbol backtests** (`--symbols BTCUSDT,ETHUSDT,SOLUSDT` or
   the `symbols` list in `config.yaml`): one run per symbol, each with
   the full starting balance, plus a combined total
+- **Multi-symbol paper trading** (`bot.py paper`, same `symbols` list):
+  one virtual state per symbol, each with the full starting balance,
+  so a paper run is directly comparable with the multi-symbol
+  backtest; `--symbols` / `--symbol` override it. Live mode still
+  trades only `symbol`.
 - **Risk controls**: stop-loss, take-profit, trailing stop-loss,
   max position size per trade, max daily loss halt, 0.1% taker fee
   accounted for in every simulation
@@ -73,7 +78,7 @@ python backtest.py --save-trades backtest_trades.csv --save-summary backtest_sum
 # in config.yaml: BTCUSDT, ETHUSDT, SOLUSDT). Each symbol runs
 # independently with the full $1,000 starting balance; the table
 # ends with a TOTAL column (return on the combined capital) and a
-# best-symbol line. Paper/live mode still trade only `symbol`.
+# best-symbol line. Live mode still trades only `symbol`.
 python bot.py backtest --symbols BTCUSDT,ETHUSDT,SOLUSDT
 python backtest.py --symbols ETHUSDT,SOLUSDT --strategy rsi_macd
 # Run the RSI + MACD variant instead of the EMA default:
@@ -135,6 +140,46 @@ with the forming candle included, so their buy-and-hold numbers
 are very slightly flattered; the strategy returns are unaffected.)
 ```
 
+### Multi-symbol backtest, fresh window + multi-symbol paper (2026-12-06)
+
+`python bot.py backtest` and `python bot.py backtest --compare
+--symbols BTCUSDT,ETHUSDT,SOLUSDT`, real 1h klines, starting balance
+$1,000 per symbol, 0.1% taker fee, 2% stop-loss / 4% take-profit, 1%
+trailing stop after +2%, 10% position size. EMA period 26 Oct 16:00 →
+6 Dec 02:00 UTC (971 candles); RSI + MACD period 27 Oct 01:00 → 6 Dec
+02:00 UTC (962 candles).
+
+| Metric | BTCUSDT | ETHUSDT | SOLUSDT | TOTAL |
+|---|---:|---:|---:|---:|
+| **EMA — final balance** | **$988.48 (−1.15%)** | **$991.12 (−0.89%)** | **$994.06 (−0.59%)** | **$2,973.66 (−0.88%)** |
+| EMA — buy & hold | −45.48% | −40.99% | −41.68% | −42.72% (mean) |
+| EMA — trades | 12 (2 wins / 10 losses) | 10 (4 / 6) | 9 (4 / 5) | 31 (10 / 21) |
+| EMA — win rate / max DD | 16.7% / −1.27% | 40.0% / −1.00% | 44.4% / −0.94% | 32.3% / −1.27% (worst) |
+| **RSI + MACD — final balance** | **$979.89 (−2.01%)** | **$973.08 (−2.69%)** | **$979.30 (−2.07%)** | **$2,932.27 (−2.26%)** |
+| RSI + MACD — buy & hold | −45.37% | −41.05% | −41.27% | −42.56% (mean) |
+| RSI + MACD — trades | 34 (9 / 25) | 33 (11 / 22) | 41 (14 / 27) | 108 (34 / 74) |
+| RSI + MACD — win rate / max DD | 26.5% / −2.20% | 33.3% / −3.17% | 34.1% / −2.27% | 31.5% / −3.17% (worst) |
+
+**Read this plainly: the extra day changed nothing — both variants
+still lose on every symbol.** EMA's loss narrowed slightly versus the
+5 Dec window (TOTAL −0.98% → −0.88%) only because the window now ends
+a day later; RSI + MACD got worse (−2.11% → −2.26%). The pattern is
+unchanged: EMA trades ~3x less often and loses ~2.5x less than
+RSI + MACD, and both lose far less than buy & hold (−41% to −45%).
+Nothing here justifies live trading.
+
+(Also in this update: paper mode now trades all configured symbols at
+once — one virtual state per symbol, each with the full $1,000, the
+same convention as the backtest aggregate — verified with a live
+1-iteration run polling BTC/ETH/SOL and printing a per-symbol final
+equity; the trade log gains a leading `symbol` column. And the
+backtester no longer crashes with a bare `IndexError` when the fetched
+frame is shorter than the indicator warm-up — a newly listed symbol,
+or `--limit 20` — it now raises a `ValueError` naming the symbol, the
+candles fetched, and the warm-up needed. Covered by
+`test_multi_symbol.py`, now 37 checks; `test_partial_fill.py` still
+7/7.)
+
 With `--compare`, `--save-trades` / `--save-summary` write one file per
 variant (`backtest_trades_ema.csv`, `backtest_trades_rsi_macd.csv`, …).
 Both variants share the same fees, stop-loss / take-profit, position
@@ -155,6 +200,15 @@ to `paper_trades.csv`. Stop with Ctrl+C.
 ```bash
 python bot.py paper --iterations 6 --poll-seconds 5   # short demo run
 ```
+
+By default paper mode trades every symbol in the `symbols` list in
+`config.yaml` (BTCUSDT, ETHUSDT, SOLUSDT), each with its own virtual
+state and the full $1,000 starting balance — the same convention as
+the multi-symbol backtest, so the two are directly comparable.
+`--symbols` / `--symbol` override the list, e.g.
+`python bot.py paper --symbol ETHUSDT` for a single-symbol run.
+The trade log has a `symbol` column first, so rows from different
+symbols stay separate.
 
 ### 3. Live trading — real orders (triple-gated)
 
@@ -182,8 +236,8 @@ IP whitelist if your IP is static. The bot never prints or logs your keys.
 
 | Setting | Default | What it does |
 |---|---|---|
-| `symbol` | `BTCUSDT` | Spot pair to trade (paper/live mode) |
-| `symbols` | `[BTCUSDT, ETHUSDT, SOLUSDT]` | Symbols a backtest covers by default; `--symbols` / `--symbol` override it |
+| `symbol` | `BTCUSDT` | Spot pair to trade (live mode; paper trades the `symbols` list by default) |
+| `symbols` | `[BTCUSDT, ETHUSDT, SOLUSDT]` | Symbols a backtest or paper run covers by default; `--symbols` / `--symbol` override it |
 | `interval` | `1h` | Candle size (`1m 5m 15m 1h 4h 1d` …) |
 | `limit` | `1000` | Candles fetched for backtest / warm-up |
 | `strategy.ema_fast` | `12` | Fast EMA period |
@@ -381,7 +435,7 @@ list is identical to the pre-fix run — it only corrects the curve.)
 |---|---|
 | `bot.py` | CLI: `backtest` / `paper` / `live` modes |
 | `test_partial_fill.py` | Mock tests for the live partial-fill fix (no keys/network) |
-| `test_multi_symbol.py` | Offline tests for multi-symbol backtests + the forming-candle fix (no keys/network) |
+| `test_multi_symbol.py` | Offline tests for multi-symbol backtests + the forming-candle fix, the short-data warm-up guard, and the multi-symbol paper step (no keys/network) |
 | `backtest.py` | Backtest engine (also runnable standalone); `--strategy` / `--compare` / `--symbols` |
 | `strategy.py` | EMA + RSI and RSI + MACD indicators and signals |
 | `market.py` | Public Binance market-data helpers |

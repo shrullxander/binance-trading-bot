@@ -107,6 +107,15 @@ def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None,
         df = drop_forming_candle(klines_to_df(raw))
     df, warmup = _apply_strategy(df, cfg, strategy_name)
     # Warm-up: indicators need history before signals are meaningful.
+    # With fewer candles than the warm-up (a newly listed symbol, or a
+    # small --limit) the slice below used to come back empty and the
+    # summary crashed with a bare IndexError. Fail loudly instead.
+    if len(df) <= warmup:
+        raise ValueError(
+            f"not enough candles for {symbol}: {len(df)} fetched, but the "
+            f"{strategy_name} indicators need {warmup} warm-up candles "
+            f"before the first signal (fetch more with --limit, or use a "
+            f"symbol with more history)")
     df = df.iloc[warmup:]
 
     cash = start_balance
@@ -337,8 +346,9 @@ def resolve_symbols(cfg, symbols_arg=None, symbol_arg=None):
     3. config.yaml `symbols` list (string or list)
     4. config.yaml `symbol` (the single-symbol default)
 
-    Paper and live mode ignore this entirely — they still trade only
-    config `symbol`.
+    Paper mode uses this too (one TraderState per symbol, each with
+    the full starting balance); live mode ignores it and still trades
+    only config `symbol`.
     """
     if symbols_arg:
         return parse_symbols(symbols_arg)

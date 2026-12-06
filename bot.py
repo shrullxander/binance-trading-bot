@@ -130,8 +130,74 @@ def apply_sell_fill(state, filled, price, min_notional, round_qty):
 # --------------------------------------------------------------------------
 # Paper trading (simulated, no real money)
 # --------------------------------------------------------------------------
-def run_paper(cfg, iterations=None, poll_seconds=None):
-    symbol = cfg["symbol"]
+def paper_step(state, symbol, price, signal, log_trade, now):
+    """One poll for one symbol: exits first, then entries.
+
+    The same state machine the single-symbol paper loop always ran —
+    fixed stop-loss, then trailing stop, then take-profit, then signal
+    exit; BUY on a buy signal unless the max-daily-loss halt is hit.
+    Returns the action string ("HOLD", "BUY signal", "SELL <reason>").
+    ``log_trade`` takes (side, symbol, price, qty, reason).
+    """
+    action = "HOLD"
+    if state.qty > 0:
+        # Trail the highest price seen since entry; the stop only
+        # moves up, never down. Exit checks run in the same order as
+        # the backtester: fixed stop-loss, then trailing stop, then
+        # take-profit, then signal.
+        state.peak_price = max(state.peak_price, price)
+        trail = state.trailing_stop()
+        exit_reason = None
+        if price <= state.entry_price * (1 - state.sl_pct):
+            exit_reason = "stop-loss"
+        elif trail is not None and price <= trail:
+            exit_reason = "trailing-stop"
+        elif price >= state.entry_price * (1 + state.tp_pct):
+            exit_reason = "take-profit"
+        elif signal == "SELL":
+            exit_reason = "signal"
+        if exit_reason is not None:
+            proceeds = state.qty * price * (1 - state.fee)
+            pnl = proceeds - state.qty * state.entry_price * (1 + state.fee)
+            state.cash += proceeds
+            log_trade("SELL", symbol, price, state.qty, exit_reason)
+            state.record_exit(pnl)
+            print(f"[{now}] {symbol} SELL ({exit_reason}) {state.qty:.6f} "
+                  f"@ ${price:,.2f} | P&L ${pnl:+.2f} | "
+                  f"cash ${state.cash:,.2f}")
+            state.qty, state.entry_price, state.peak_price = 0.0, 0.0, 0.0
+            action = f"SELL {exit_reason}"
+    elif signal == "BUY":
+        if state.daily_loss_hit():
+            print(f"[{now}] {symbol} BUY signal ignored: max daily loss "
+                  f"reached.")
+        else:
+            spend = state.cash * state.pos_pct
+            buy_qty = spend / (price * (1 + state.fee))
+            state.cash -= spend
+            state.qty = buy_qty
+            state.entry_price = price
+            state.peak_price = price
+            state.trades += 1
+            log_trade("BUY", symbol, price, buy_qty, "signal")
+            print(f"[{now}] {symbol} BUY {buy_qty:.6f} @ ${price:,.2f} "
+                  f"| spent ${spend:.2f} | cash ${state.cash:,.2f}")
+            action = "BUY signal"
+    return action
+
+
+def run_paper(cfg, iterations=None, poll_seconds=None, symbols_arg=None,
+              symbol_arg=None):
+    """Paper-trade every resolved symbol at once (default: the `symbols`
+    list in config.yaml — BTCUSDT, ETHUSDT, SOLUSDT).
+
+    Each symbol gets its own TraderState with the full starting
+    balance, the same convention as the multi-symbol backtest
+    aggregate — so a paper run is directly comparable with
+    ``bot.py backtest`` on the same symbols. Live mode still trades
+    only config ``symbol``; it is untouched by this.
+    """
+    symbols = resolve_symbols(cfg, symbols_arg, symbol_arg)
     interval = cfg["interval"]
     base_url = cfg.get("binance", {}).get("base_url", DEFAULT_BASE_URL)
     poll = poll_seconds if poll_seconds is not None else int(
@@ -139,10 +205,12 @@ def run_paper(cfg, iterations=None, poll_seconds=None):
     )
     log_file = cfg.get("paper", {}).get("log_file", "paper_trades.csv")
     strat = cfg["strategy"]
-    state = TraderState(cfg)
+    states = {sym: TraderState(cfg) for sym in symbols}
 
-    print(f"[paper] {symbol} {interval} | virtual balance "
-          f"${state.start_balance:,.2f} | polling every {poll}s")
+    print(f"[paper] {', '.join(symbols)} {interval} | virtual balance "
+          f"${sum(s.start_balance for s in states.values()):,.2f} "
+          f"(${states[symbols[0]].start_balance:,.2f} per symbol) | "
+          f"polling every {poll}s")
     print("[paper] No real orders are placed in this mode. "
           "Ctrl+C to stop.\n")
 
@@ -150,88 +218,54 @@ def run_paper(cfg, iterations=None, poll_seconds=None):
     log_fh = open(log_file, "a", newline="", encoding="utf-8")
     writer = csv.writer(log_fh)
     if not log_exists:
-        writer.writerow(["time_utc", "side", "price", "qty", "value_usdt",
-                         "fee_usdt", "cash_usdt", "position_qty", "reason"])
+        writer.writerow(["symbol", "time_utc", "side", "price", "qty",
+                         "value_usdt", "fee_usdt", "cash_usdt",
+                         "position_qty", "reason"])
 
-    def log_trade(side, price, qty, reason):
+    def log_trade(side, symbol, price, qty, reason):
+        state = states[symbol]
         value = qty * price
         fee_paid = value * state.fee
         writer.writerow([
-            datetime.now(timezone.utc).isoformat(), side, f"{price:.2f}",
-            f"{qty:.6f}", f"{value:.2f}", f"{fee_paid:.2f}",
-            f"{state.cash:.2f}", f"{state.qty:.6f}", reason,
+            symbol, datetime.now(timezone.utc).isoformat(), side,
+            f"{price:.2f}", f"{qty:.6f}", f"{value:.2f}",
+            f"{fee_paid:.2f}", f"{state.cash:.2f}",
+            f"{state.qty:.6f}", reason,
         ])
         log_fh.flush()
 
     n = 0
-    last_price = None
+    last_prices = {}
     try:
         while iterations is None or n < iterations:
             n += 1
-            try:
-                price = get_price(symbol, base_url=base_url)
-                last_price = price
-                raw = get_klines(symbol, interval, limit=100, base_url=base_url)
-                df = klines_to_df(raw)
-                df = add_indicators(df, strat["ema_fast"], strat["ema_slow"],
-                                    strat["rsi_period"])
-                df = add_signals(df, strat["rsi_overbought"])
-                closed = df.iloc[:-1]  # last candle is still forming
-                signal = str(closed["signal"].iloc[-1])
-                rsi = float(closed["rsi"].iloc[-1])
-            except Exception as exc:  # noqa: BLE001 - keep polling on errors
-                print(f"[paper] data error: {exc} (retrying in {poll}s)")
-                time.sleep(poll)
-                continue
-
             now = datetime.now(timezone.utc).strftime("%H:%M:%S")
-            action = "HOLD"
-            if state.qty > 0:
-                # Trail the highest price seen since entry; the stop
-                # only moves up, never down. Exit checks run in the
-                # same order as the backtester: fixed stop-loss, then
-                # trailing stop, then take-profit, then signal.
-                state.peak_price = max(state.peak_price, price)
-                trail = state.trailing_stop()
-                exit_reason = None
-                if price <= state.entry_price * (1 - state.sl_pct):
-                    exit_reason = "stop-loss"
-                elif trail is not None and price <= trail:
-                    exit_reason = "trailing-stop"
-                elif price >= state.entry_price * (1 + state.tp_pct):
-                    exit_reason = "take-profit"
-                elif signal == "SELL":
-                    exit_reason = "signal"
-                if exit_reason is not None:
-                    proceeds = state.qty * price * (1 - state.fee)
-                    pnl = proceeds - state.qty * state.entry_price * (1 + state.fee)
-                    state.cash += proceeds
-                    log_trade("SELL", price, state.qty, exit_reason)
-                    state.record_exit(pnl)
-                    print(f"[{now}] SELL ({exit_reason}) {state.qty:.6f} @ ${price:,.2f} "
-                          f"| P&L ${pnl:+.2f} | cash ${state.cash:,.2f}")
-                    state.qty, state.entry_price, state.peak_price = 0.0, 0.0, 0.0
-                    action = f"SELL {exit_reason}"
-            elif signal == "BUY":
-                if state.daily_loss_hit():
-                    print(f"[{now}] BUY signal ignored: max daily loss reached.")
-                else:
-                    spend = state.cash * state.pos_pct
-                    buy_qty = spend / (price * (1 + state.fee))
-                    state.cash -= spend
-                    state.qty = buy_qty
-                    state.entry_price = price
-                    state.peak_price = price
-                    state.trades += 1
-                    log_trade("BUY", price, buy_qty, "signal")
-                    print(f"[{now}] BUY {buy_qty:.6f} @ ${price:,.2f} "
-                          f"| spent ${spend:,.2f} | cash ${state.cash:,.2f}")
-                    action = "BUY signal"
+            for symbol in symbols:
+                state = states[symbol]
+                try:
+                    price = get_price(symbol, base_url=base_url)
+                    last_prices[symbol] = price
+                    raw = get_klines(symbol, interval, limit=100,
+                                     base_url=base_url)
+                    df = klines_to_df(raw)
+                    df = add_indicators(df, strat["ema_fast"],
+                                        strat["ema_slow"], strat["rsi_period"])
+                    df = add_signals(df, strat["rsi_overbought"])
+                    closed = df.iloc[:-1]  # last candle is still forming
+                    signal = str(closed["signal"].iloc[-1])
+                    rsi = float(closed["rsi"].iloc[-1])
+                except Exception as exc:  # noqa: BLE001 - keep polling
+                    print(f"[paper] {symbol} data error: {exc} "
+                          f"(retrying in {poll}s)")
+                    continue
 
-            if action == "HOLD":
-                print(f"[{now}] {symbol} ${price:,.2f} | RSI {rsi:.1f} | "
-                      f"signal {signal} | equity ${state.equity(price):,.2f} "
-                      f"| cash ${state.cash:,.2f} | pos {state.qty:.6f}")
+                action = paper_step(state, symbol, price, signal,
+                                    log_trade, now)
+                if action == "HOLD":
+                    print(f"[{now}] {symbol} ${price:,.2f} | RSI {rsi:.1f} | "
+                          f"signal {signal} | equity "
+                          f"${state.equity(price):,.2f} "
+                          f"| cash ${state.cash:,.2f} | pos {state.qty:.6f}")
             if iterations is None or n < iterations:
                 time.sleep(poll)
     except KeyboardInterrupt:
@@ -239,17 +273,21 @@ def run_paper(cfg, iterations=None, poll_seconds=None):
     finally:
         log_fh.close()
 
-    try:
-        final_price = get_price(symbol, base_url=base_url)
-    except Exception:  # noqa: BLE001 - fall back to the last polled price
-        final_price = last_price
-    if final_price is None:
-        print(f"[paper] done: {state.trades} simulated trade(s) "
-              f"(trades logged to {log_file})")
-    else:
-        print(f"[paper] done: {state.trades} simulated trade(s), "
-              f"final equity ${state.equity(final_price):,.2f} "
-              f"(trades logged to {log_file})")
+    total_trades = sum(s.trades for s in states.values())
+    print(f"[paper] done: {total_trades} simulated trade(s) "
+          f"(trades logged to {log_file})")
+    for symbol in symbols:
+        state = states[symbol]
+        try:
+            final_price = get_price(symbol, base_url=base_url)
+        except Exception:  # noqa: BLE001 - fall back to last polled price
+            final_price = last_prices.get(symbol)
+        if final_price is None:
+            print(f"[paper] {symbol}: no final price available.")
+        else:
+            print(f"[paper] {symbol}: final equity "
+                  f"${state.equity(final_price):,.2f} "
+                  f"({state.trades} trade(s))")
 
 
 # --------------------------------------------------------------------------
@@ -440,6 +478,12 @@ def main():
     p_paper.add_argument("--iterations", type=int, default=None,
                          help="Stop after N polls (default: run forever).")
     p_paper.add_argument("--poll-seconds", type=int, default=None)
+    p_paper.add_argument("--symbol", default=None,
+                         help="Single symbol (default: config symbol).")
+    p_paper.add_argument("--symbols", default=None,
+                         help="Comma-separated symbols to paper trade, e.g. "
+                              "BTCUSDT,ETHUSDT,SOLUSDT (default: config "
+                              "symbols list).")
 
     p_live = sub.add_parser("live", help="REAL orders (triple-gated).")
     p_live.add_argument("--config", default="config.yaml")
@@ -472,7 +516,8 @@ def main():
         return 0
     if args.mode == "paper":
         run_paper(cfg, iterations=args.iterations,
-                  poll_seconds=args.poll_seconds)
+                  poll_seconds=args.poll_seconds,
+                  symbols_arg=args.symbols, symbol_arg=args.symbol)
         return 0
     if args.mode == "live":
         return run_live(cfg)

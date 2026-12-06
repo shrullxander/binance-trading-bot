@@ -1,4 +1,5 @@
-"""Tests for multi-symbol backtests + the forming-candle fix.
+"""Tests for multi-symbol backtests + the forming-candle fix, the
+short-data warm-up guard, and the multi-symbol paper-trading step.
 
 No network, no API keys: symbol resolution, aggregation and the
 forming-candle drop are checked on synthetic data, and run_backtest
@@ -14,6 +15,7 @@ import pandas as pd
 
 from backtest import (aggregate_summaries, parse_symbols, resolve_symbols,
                       run_backtest)
+from bot import TraderState, paper_step
 from market import drop_forming_candle, klines_to_df
 
 failures = 0
@@ -178,13 +180,100 @@ def test_run_backtest_on_synthetic_df():
           isinstance(trades, pd.DataFrame))
 
 
+def _paper_cfg():
+    return {
+        "symbol": "TESTUSDT", "interval": "1h", "limit": 1000,
+        "account": {"starting_balance_usdt": 1000.0},
+        "risk": {"fee_pct": 0.1, "position_size_pct": 10.0,
+                 "max_daily_loss_pct": 2.0},
+        "strategy": {"ema_fast": 12, "ema_slow": 26, "rsi_period": 14,
+                     "rsi_overbought": 60, "stop_loss_pct": 2.0,
+                     "take_profit_pct": 4.0, "trailing_stop_pct": 1.0,
+                     "trailing_activation_pct": 2.0,
+                     "rsi_macd": {"macd_fast": 12, "macd_slow": 26,
+                                  "macd_signal": 9, "rsi_period": 14,
+                                  "rsi_oversold": 30,
+                                  "rsi_overbought": 70}},
+    }
+
+
+def test_run_backtest_short_data():
+    """Fewer candles than the warm-up must fail loudly (ValueError),
+    not crash with a bare IndexError in the summary."""
+    start = datetime(2026, 11, 1, tzinfo=timezone.utc)
+    cfg = _paper_cfg()
+    for n, label in ((10, "10 candles"), (28, "exactly warm-up")):
+        df = klines_to_df(make_raw_klines(n, start))
+        try:
+            run_backtest(cfg, df=df)
+            check(f"short data: {label} raises ValueError", False,
+                  "no exception")
+        except ValueError:
+            check(f"short data: {label} raises ValueError", True)
+    df = klines_to_df(make_raw_klines(29, start))
+    try:
+        summary, _ = run_backtest(cfg, df=df)
+        check("short data: warm-up + 1 runs", summary["candles"] == 1,
+              f"got {summary['candles']}")
+    except ValueError as exc:
+        check("short data: warm-up + 1 runs", False, str(exc))
+
+
+def test_paper_step():
+    """paper_step is the per-symbol state machine multi-symbol paper
+    trading runs: BUY opens, SELL / stop-loss closes, the daily-loss
+    halt blocks entries, and the log rows carry the symbol."""
+    logged = []
+
+    def fake_log(side, symbol, price, qty, reason):
+        logged.append((side, symbol, price, qty, reason))
+
+    state = TraderState(_paper_cfg())
+    check("paper: HOLD with no position does nothing",
+          paper_step(state, "ETHUSDT", 3000.0, "HOLD", fake_log,
+                     "00:00:00") == "HOLD"
+          and state.qty == 0.0 and state.trades == 0)
+    check("paper: BUY opens a position",
+          paper_step(state, "ETHUSDT", 3000.0, "BUY", fake_log,
+                     "00:00:01") == "BUY signal"
+          and state.qty > 0 and state.trades == 1
+          and abs(state.cash - 900.0) < 0.01, f"cash={state.cash}")
+    check("paper: log row carries the symbol",
+          logged and logged[0][1] == "ETHUSDT", f"logged={logged}")
+    check("paper: HOLD keeps the position",
+          paper_step(state, "ETHUSDT", 3050.0, "HOLD", fake_log,
+                     "00:00:02") == "HOLD"
+          and state.qty > 0)
+    check("paper: SELL signal closes the position",
+          paper_step(state, "ETHUSDT", 3050.0, "SELL", fake_log,
+                     "00:00:03") == "SELL signal"
+          and state.qty == 0.0)
+    # Stop-loss: fresh position at 3000, price 2930 is below the -2%
+    # stop (2940).
+    state2 = TraderState(_paper_cfg())
+    paper_step(state2, "SOLUSDT", 3000.0, "BUY", fake_log, "00:00:04")
+    check("paper: stop-loss exits below the stop level",
+          paper_step(state2, "SOLUSDT", 2930.0, "HOLD", fake_log,
+                     "00:00:05") == "SELL stop-loss"
+          and state2.qty == 0.0)
+    # Daily-loss halt: book a -2% day, then a BUY must be refused.
+    state3 = TraderState(_paper_cfg())
+    state3.daily_pnl[state3._today()] = -20.0  # -2% of $1000
+    check("paper: daily-loss halt blocks a BUY",
+          paper_step(state3, "BTCUSDT", 60000.0, "BUY", fake_log,
+                     "00:00:06") == "HOLD"
+          and state3.qty == 0.0 and state3.trades == 0)
+
+
 if __name__ == "__main__":
     test_parse_symbols()
     test_resolve_symbols()
     test_aggregate_summaries()
     test_drop_forming_candle()
     test_run_backtest_on_synthetic_df()
-    total = 27
+    test_run_backtest_short_data()
+    test_paper_step()
+    total = 37
     print(f"\n{total - failures}/{total} checks passed"
           if failures == 0 else
           f"\n{total - failures}/{total} passed, {failures} FAILED")
