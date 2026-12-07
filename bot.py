@@ -31,6 +31,7 @@ import sys
 import time
 from datetime import datetime, timezone
 
+from alerts import AlertSink, build_alert, resolve_alerts
 from backtest import (STRATEGIES, compare_backtests, load_config,
                       print_comparison, print_multi_symbol, print_summary,
                       resolve_symbols, run_backtest,
@@ -130,7 +131,7 @@ def apply_sell_fill(state, filled, price, min_notional, round_qty):
 # --------------------------------------------------------------------------
 # Paper trading (simulated, no real money)
 # --------------------------------------------------------------------------
-def paper_step(state, symbol, price, signal, log_trade, now):
+def paper_step(state, symbol, price, signal, log_trade, now, alert=None):
     """One poll for one symbol: exits first, then entries.
 
     The same state machine the single-symbol paper loop always ran —
@@ -138,6 +139,8 @@ def paper_step(state, symbol, price, signal, log_trade, now):
     exit; BUY on a buy signal unless the max-daily-loss halt is hit.
     Returns the action string ("HOLD", "BUY signal", "SELL <reason>").
     ``log_trade`` takes (side, symbol, price, qty, reason).
+    ``alert`` takes one alert dict (see alerts.build_alert) and is
+    called on every entry, exit and halted buy; None disables it.
     """
     action = "HOLD"
     if state.qty > 0:
@@ -157,20 +160,35 @@ def paper_step(state, symbol, price, signal, log_trade, now):
         elif signal == "SELL":
             exit_reason = "signal"
         if exit_reason is not None:
-            proceeds = state.qty * price * (1 - state.fee)
-            pnl = proceeds - state.qty * state.entry_price * (1 + state.fee)
+            sold_qty = state.qty
+            proceeds = sold_qty * price * (1 - state.fee)
+            pnl = proceeds - sold_qty * state.entry_price * (1 + state.fee)
             state.cash += proceeds
-            log_trade("SELL", symbol, price, state.qty, exit_reason)
             state.record_exit(pnl)
-            print(f"[{now}] {symbol} SELL ({exit_reason}) {state.qty:.6f} "
+            # Reset the position BEFORE logging: log_trade reads
+            # state.qty/state.cash at call time, so logging first
+            # wrote the pre-sale quantity into the CSV's position_qty
+            # column on every SELL row even though the position was
+            # already closed (fixed 2026-12-07).
+            state.qty, state.entry_price, state.peak_price = 0.0, 0.0, 0.0
+            log_trade("SELL", symbol, price, sold_qty, exit_reason)
+            if alert is not None:
+                alert(build_alert("exit", symbol, mode="paper", side="SELL",
+                                  price=price, qty=sold_qty,
+                                  reason=exit_reason, pnl_usdt=pnl,
+                                  cash_usdt=state.cash))
+            print(f"[{now}] {symbol} SELL ({exit_reason}) {sold_qty:.6f} "
                   f"@ ${price:,.2f} | P&L ${pnl:+.2f} | "
                   f"cash ${state.cash:,.2f}")
-            state.qty, state.entry_price, state.peak_price = 0.0, 0.0, 0.0
             action = f"SELL {exit_reason}"
     elif signal == "BUY":
         if state.daily_loss_hit():
             print(f"[{now}] {symbol} BUY signal ignored: max daily loss "
                   f"reached.")
+            if alert is not None:
+                alert(build_alert("halt", symbol, mode="paper", side="BUY",
+                                  price=price, reason="max-daily-loss",
+                                  cash_usdt=state.cash))
         else:
             spend = state.cash * state.pos_pct
             buy_qty = spend / (price * (1 + state.fee))
@@ -180,6 +198,10 @@ def paper_step(state, symbol, price, signal, log_trade, now):
             state.peak_price = price
             state.trades += 1
             log_trade("BUY", symbol, price, buy_qty, "signal")
+            if alert is not None:
+                alert(build_alert("entry", symbol, mode="paper", side="BUY",
+                                  price=price, qty=buy_qty, reason="signal",
+                                  cash_usdt=state.cash))
             print(f"[{now}] {symbol} BUY {buy_qty:.6f} @ ${price:,.2f} "
                   f"| spent ${spend:.2f} | cash ${state.cash:,.2f}")
             action = "BUY signal"
@@ -187,7 +209,7 @@ def paper_step(state, symbol, price, signal, log_trade, now):
 
 
 def run_paper(cfg, iterations=None, poll_seconds=None, symbols_arg=None,
-              symbol_arg=None):
+              symbol_arg=None, alerts_flag=None):
     """Paper-trade every resolved symbol at once (default: the `symbols`
     list in config.yaml — BTCUSDT, ETHUSDT, SOLUSDT).
 
@@ -206,13 +228,19 @@ def run_paper(cfg, iterations=None, poll_seconds=None, symbols_arg=None,
     log_file = cfg.get("paper", {}).get("log_file", "paper_trades.csv")
     strat = cfg["strategy"]
     states = {sym: TraderState(cfg) for sym in symbols}
+    sink = resolve_alerts(cfg, alerts_flag)
 
     print(f"[paper] {', '.join(symbols)} {interval} | virtual balance "
           f"${sum(s.start_balance for s in states.values()):,.2f} "
           f"(${states[symbols[0]].start_balance:,.2f} per symbol) | "
           f"polling every {poll}s")
     print("[paper] No real orders are placed in this mode. "
-          "Ctrl+C to stop.\n")
+          "Ctrl+C to stop.")
+    if sink.enabled:
+        print(f"[paper] Trade alerts on: JSON lines to stdout + "
+              f"{sink.log_file}"
+              + (f" + webhook {sink.webhook_url}" if sink.webhook_url
+                 else "") + ".")
 
     log_exists = os.path.exists(log_file)
     log_fh = open(log_file, "a", newline="", encoding="utf-8")
@@ -260,7 +288,8 @@ def run_paper(cfg, iterations=None, poll_seconds=None, symbols_arg=None,
                     continue
 
                 action = paper_step(state, symbol, price, signal,
-                                    log_trade, now)
+                                    log_trade, now,
+                                    alert=sink.emit if sink.enabled else None)
                 if action == "HOLD":
                     print(f"[{now}] {symbol} ${price:,.2f} | RSI {rsi:.1f} | "
                           f"signal {signal} | equity "
@@ -306,7 +335,7 @@ def live_gates_pass(cfg):
     return True, ""
 
 
-def run_live(cfg):
+def run_live(cfg, alerts_flag=None):
     # Load .env FIRST: gate 2 (LIVE_TRADING=true) is documented as
     # living in .env, so it must be visible to the gate check below.
     # Keys are still only read after all three gates pass.
@@ -345,6 +374,12 @@ def run_live(cfg):
     base_url = cfg.get("binance", {}).get("base_url", DEFAULT_BASE_URL)
     strat = cfg["strategy"]
     state = TraderState(cfg)
+    sink = resolve_alerts(cfg, alerts_flag)
+    if sink.enabled:
+        print(f"[live] Trade alerts on: JSON lines to stdout + "
+              f"{sink.log_file}"
+              + (f" + webhook {sink.webhook_url}" if sink.webhook_url
+                 else "") + ".")
 
     # Symbol filters: step size and minimum notional, for valid orders.
     info = client.get_symbol_info(symbol)
@@ -411,6 +446,13 @@ def run_live(cfg):
                         filled = float(order.get("executedQty", state.qty))
                         remaining, pnl = apply_sell_fill(
                             state, filled, price, min_notional, round_qty)
+                        if sink.enabled:
+                            sink.emit(build_alert(
+                                "exit", symbol, mode="live", side="SELL",
+                                price=price, qty=filled, reason=reason,
+                                pnl_usdt=pnl, cash_usdt=state.cash,
+                                extra={"remaining_qty": round(remaining, 6)}
+                                if remaining > 0 else None))
                         if remaining > 0:
                             print(f"[{now}] PARTIAL FILL: sold {filled:.6f}, "
                                   f"{remaining:.6f} left — retrying next poll "
@@ -421,6 +463,11 @@ def run_live(cfg):
             elif signal == "BUY":
                 if state.daily_loss_hit():
                     print(f"[{now}] BUY ignored: max daily loss reached.")
+                    if sink.enabled:
+                        sink.emit(build_alert(
+                            "halt", symbol, mode="live", side="BUY",
+                            price=price, reason="max-daily-loss",
+                            cash_usdt=state.cash))
                 else:
                     # Refresh real USDT balance before sizing the order.
                     balance = client.get_asset_balance(asset="USDT")
@@ -439,6 +486,11 @@ def run_live(cfg):
                             state.entry_price = price
                             state.peak_price = price
                             state.trades += 1
+                            if sink.enabled:
+                                sink.emit(build_alert(
+                                    "entry", symbol, mode="live", side="BUY",
+                                    price=price, qty=filled, reason="signal",
+                                    cash_usdt=state.cash))
                             print(f"[{now}] BOUGHT {filled:.6f} @ ${price:,.2f} "
                                   f"| spent ${filled * price:,.2f}")
             time.sleep(10)
@@ -472,9 +524,18 @@ def main():
                              "print a side-by-side comparison.")
     p_back.add_argument("--no-trailing-stop", action="store_true",
                         help="Disable the trailing stop for this run.")
+    p_back.add_argument("--alerts", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Emit trade alerts (JSON lines to stdout + "
+                             "alerts.log) for this backtest; --no-alerts "
+                             "silences them (default: off for backtests).")
 
     p_paper = sub.add_parser("paper", help="Simulated live trading (default).")
     p_paper.add_argument("--config", default="config.yaml")
+    p_paper.add_argument("--alerts", action=argparse.BooleanOptionalAction,
+                         default=None,
+                         help="Emit trade alerts for this run "
+                              "(default: alerts.enabled in config.yaml).")
     p_paper.add_argument("--iterations", type=int, default=None,
                          help="Stop after N polls (default: run forever).")
     p_paper.add_argument("--poll-seconds", type=int, default=None)
@@ -487,6 +548,10 @@ def main():
 
     p_live = sub.add_parser("live", help="REAL orders (triple-gated).")
     p_live.add_argument("--config", default="config.yaml")
+    p_live.add_argument("--alerts", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Emit trade alerts for this run "
+                             "(default: alerts.enabled in config.yaml).")
 
     args = parser.parse_args()
     cfg = load_config(args.config)
@@ -496,31 +561,40 @@ def main():
             cfg = copy.deepcopy(cfg)
             cfg["strategy"]["trailing_stop_pct"] = 0.0
         symbols = resolve_symbols(cfg, args.symbols, args.symbol)
+        # Backtests only emit alerts with --alerts (their tables stay
+        # clean otherwise); the config switch does not turn them on
+        # here. Paper/live follow the config switch instead.
+        alert_cb = None
+        if args.alerts:
+            alert_cb = AlertSink(cfg, enabled=True).emit
         if args.compare:
             for symbol in symbols:
                 results = compare_backtests(cfg, symbol=symbol,
                                             interval=args.interval,
-                                            limit=args.limit)
+                                            limit=args.limit,
+                                            alert=alert_cb)
                 print_comparison(results)
             return 0
         if len(symbols) > 1:
             results, aggregate = run_multi_symbol_backtest(
                 cfg, symbols=symbols, interval=args.interval,
-                limit=args.limit, strategy_name=args.strategy)
+                limit=args.limit, strategy_name=args.strategy,
+                alert=alert_cb)
             print_multi_symbol(results, aggregate)
             return 0
         summary, _ = run_backtest(cfg, symbol=symbols[0],
                                   interval=args.interval, limit=args.limit,
-                                  strategy_name=args.strategy)
+                                  strategy_name=args.strategy, alert=alert_cb)
         print_summary(summary)
         return 0
     if args.mode == "paper":
         run_paper(cfg, iterations=args.iterations,
                   poll_seconds=args.poll_seconds,
-                  symbols_arg=args.symbols, symbol_arg=args.symbol)
+                  symbols_arg=args.symbols, symbol_arg=args.symbol,
+                  alerts_flag=args.alerts)
         return 0
     if args.mode == "live":
-        return run_live(cfg)
+        return run_live(cfg, alerts_flag=args.alerts)
     return 2
 
 

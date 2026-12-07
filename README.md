@@ -45,6 +45,10 @@ with `backtest.py --compare`.
   where all funds are fake
 - **Paper trade log** (`paper_trades.csv`) so you can review every
   simulated trade
+- **Trade alerts** (`alerts.py`): every entry, exit and max-daily-loss
+  halt emits one structured JSON line to stdout and `alerts.log`,
+  ready to POST to a webhook (Discord/Slack/n8n/your own endpoint) —
+  see [Trade alerts](#trade-alerts)
 
 ## Quick start
 
@@ -180,6 +184,47 @@ candles fetched, and the warm-up needed. Covered by
 `test_multi_symbol.py`, now 37 checks; `test_partial_fill.py` still
 7/7.)
 
+### Multi-symbol backtest, fresh window + trade alerts (2026-12-07)
+
+`python bot.py backtest` and `python bot.py backtest --compare
+--symbols BTCUSDT,ETHUSDT,SOLUSDT`, real 1h klines, starting balance
+$1,000 per symbol, 0.1% taker fee, 2% stop-loss / 4% take-profit, 1%
+trailing stop after +2%, 10% position size. EMA period 27 Oct 16:00 →
+7 Dec 02:00 UTC (971 candles); RSI + MACD period 28 Oct 01:00 → 7 Dec
+02:00 UTC (962 candles).
+
+| Metric | BTCUSDT | ETHUSDT | SOLUSDT | TOTAL |
+|---|---:|---:|---:|---:|
+| **EMA — final balance** | **$989.41 (−1.06%)** | **$992.11 (−0.79%)** | **$997.38 (−0.26%)** | **$2,978.90 (−0.70%)** |
+| EMA — buy & hold | −41.42% | −37.47% | −38.93% | −39.27% (mean) |
+| EMA — trades | 11 (2 wins / 9 losses) | 10 (4 / 6) | 10 (5 / 5) | 31 (11 / 20) |
+| EMA — win rate / max DD | 18.2% / −1.17% | 40.0% / −1.03% | 50.0% / −0.94% | 35.5% / −1.17% (worst) |
+| **RSI + MACD — final balance** | **$978.75 (−2.13%)** | **$970.85 (−2.91%)** | **$977.81 (−2.22%)** | **$2,927.41 (−2.42%)** |
+| RSI + MACD — buy & hold | −41.63% | −37.57% | −39.29% | −39.50% (mean) |
+| RSI + MACD — trades | 33 (8 / 25) | 34 (10 / 24) | 40 (13 / 27) | 107 (31 / 76) |
+| RSI + MACD — win rate / max DD | 24.2% / −2.13% | 29.4% / −3.19% | 32.5% / −2.27% | 29.0% / −3.19% (worst) |
+
+**Read this plainly: the window rolled forward another day and the
+verdict is the same — both variants still lose on every symbol, and
+the market fell further (BTC ~$46,900 at the end of the window, down
+from ~$78,000 at the start of November).** EMA's TOTAL loss improved
+slightly versus the 6 Dec window (−0.88% → −0.70%) only because SOL
+hit a 50% win rate this window; RSI + MACD got worse again (−2.26% →
+−2.42%). The strategy still loses far less than buy & hold (−37% to
+−42%), but that is the stop-loss doing its job, not the strategy
+winning. Nothing here justifies live trading.
+
+(Also in this update: trade alerts — see [Trade alerts](#trade-alerts)
+— and a paper-log fix: `paper_trades.csv` SELL rows used to record
+the pre-sale quantity in the `position_qty` column even though the
+position was already closed; the position is now reset before the row
+is written, so SELL rows log `position_qty` 0. Covered by
+`test_alerts.py`, 25 checks. The fix touches only the paper log, so
+the backtest numbers above are identical before and after it —
+verified by running the full multi-symbol backtest on both sides of
+the change: EMA TOTAL $2,978.90 (−0.70%), RSI + MACD TOTAL $2,927.41
+(−2.42%) in both runs.)
+
 With `--compare`, `--save-trades` / `--save-summary` write one file per
 variant (`backtest_trades_ema.csv`, `backtest_trades_rsi_macd.csv`, …).
 Both variants share the same fees, stop-loss / take-profit, position
@@ -209,6 +254,51 @@ the multi-symbol backtest, so the two are directly comparable.
 `python bot.py paper --symbol ETHUSDT` for a single-symbol run.
 The trade log has a `symbol` column first, so rows from different
 symbols stay separate.
+
+### Trade alerts
+
+Every entry, exit and max-daily-loss halt emits one structured alert:
+a JSON object printed as one line on stdout and appended to
+`alerts.log` (config: `alerts.log_file`). The JSON object **is** the
+webhook payload — point `alerts.webhook_url` at any endpoint that
+accepts JSON (a Discord/Slack webhook, n8n, your own server) and the
+bot POSTs each alert there. With the URL empty (the default) alerts
+stay local only. A failed webhook POST never stops the bot; it is
+reported on stderr and the trade continues. No keys or secrets are
+ever included in an alert.
+
+```bash
+python bot.py paper --alerts        # alerts on (default: alerts.enabled in config.yaml)
+python bot.py paper --no-alerts     # silence alerts for this run
+python bot.py backtest --alerts     # alerts for a backtest run (off by default there)
+python backtest.py --alerts --symbol BTCUSDT
+```
+
+Paper and live mode follow `alerts.enabled` in `config.yaml`
+(default `true`); `--alerts` / `--no-alerts` override it for one run.
+Backtests only emit alerts with `--alerts`, so their result tables
+stay clean otherwise. Alert events:
+
+| Event | When it fires | Extra fields |
+|---|---|---|
+| `entry` | a BUY fills | `price`, `qty`, `reason: "signal"`, `cash_usdt` |
+| `exit` | a SELL fills | `price`, `qty`, `reason`, `pnl_usdt`, `cash_usdt` |
+| `halt` | a BUY signal is refused — max daily loss reached | `reason: "max-daily-loss"`, `cash_usdt` |
+
+Exit `reason` is one of `stop-loss`, `take-profit`, `trailing-stop`,
+`signal`, `close-at-end` (backtest only) or `partial-fill-retry`
+(live only). A live partial fill also carries `remaining_qty`.
+Real alert lines from a BTC backtest (`--alerts`):
+
+```json
+{"type":"trade_alert","event":"entry","timestamp":"2026-11-04T06:00:00+00:00","mode":"backtest","symbol":"BTCUSDT","side":"BUY","price":78007.91,"qty":0.001281,"reason":"signal","cash_usdt":900.03}
+{"type":"trade_alert","event":"exit","timestamp":"2026-11-04T14:00:00+00:00","mode":"backtest","symbol":"BTCUSDT","side":"SELL","price":78869.0,"qty":0.001281,"reason":"trailing-stop","pnl_usdt":0.9,"cash_usdt":1000.93}
+{"type":"trade_alert","event":"exit","timestamp":"2026-11-17T15:00:00+00:00","mode":"backtest","symbol":"BTCUSDT","side":"SELL","price":63717.65,"qty":0.001531,"reason":"stop-loss","pnl_usdt":-2.19,"cash_usdt":994.29}
+```
+
+Covered by `test_alerts.py` (25 checks, no keys/network): payload
+shape, disabled/enabled sink, dead-webhook handling, paper-step
+entry/exit/halt alerts, and backtest alerts on synthetic klines.
 
 ### 3. Live trading — real orders (triple-gated)
 
@@ -263,6 +353,9 @@ IP whitelist if your IP is static. The bot never prints or logs your keys.
 | `live.enabled` / `live.confirm` | `false` / `""` | Live-trading gates (see above) |
 | `paper.poll_seconds` | `10` | Seconds between price checks |
 | `paper.log_file` | `paper_trades.csv` | Simulated-trade log |
+| `alerts.enabled` | `true` | Emit trade alerts in paper/live mode (`--alerts` / `--no-alerts` override for one run; backtests need `--alerts`) |
+| `alerts.log_file` | `alerts.log` | Alert JSON lines are appended here (in addition to stdout) |
+| `alerts.webhook_url` | `""` | Optional webhook URL: each alert JSON is POSTed here; empty = no POST, alerts stay local |
 
 ## How the strategies work
 
@@ -426,6 +519,13 @@ list is identical to the pre-fix run — it only corrects the curve.)
   A market SELL on the Testnet almost always fills in full, so the
   Testnet run only proves the bot works end-to-end with the new code;
   the partial-fill logic itself is proven by the mock test.
+- **Paper log SELL rows (fixed 2026-12-07):** `paper_trades.csv`
+  SELL rows used to log the pre-sale quantity in `position_qty`
+  even though the position was already closed — the row was written
+  before the position state was reset. SELL rows now log
+  `position_qty` 0.000000. The trade itself (cash, P&L) was always
+  correct; only the logged position column was wrong. Covered by
+  `test_alerts.py` (25 checks, no keys/network).
 - The bot polls with REST requests (no websocket), so it is simple and
   robust, but it reacts at most once per poll interval.
 
@@ -434,6 +534,8 @@ list is identical to the pre-fix run — it only corrects the curve.)
 | File | Purpose |
 |---|---|
 | `bot.py` | CLI: `backtest` / `paper` / `live` modes |
+| `alerts.py` | Trade alerts: structured JSON entry/exit/halt events to stdout, `alerts.log`, optional webhook |
+| `test_alerts.py` | Offline tests for trade alerts + the paper SELL-log fix (no keys/network) |
 | `test_partial_fill.py` | Mock tests for the live partial-fill fix (no keys/network) |
 | `test_multi_symbol.py` | Offline tests for multi-symbol backtests + the forming-candle fix, the short-data warm-up guard, and the multi-symbol paper step (no keys/network) |
 | `backtest.py` | Backtest engine (also runnable standalone); `--strategy` / `--compare` / `--symbols` |

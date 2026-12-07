@@ -10,7 +10,7 @@ Run standalone:
                        [--symbols BTCUSDT,ETHUSDT,SOLUSDT]
                        [--interval 1h] [--limit 1000]
                        [--strategy ema|rsi_macd] [--compare]
-                       [--no-trailing-stop]
+                       [--no-trailing-stop] [--alerts]
 
 Or import run_backtest() / compare_backtests() /
 run_multi_symbol_backtest() from bot.py.
@@ -37,6 +37,7 @@ from datetime import datetime, timezone
 
 import pandas as pd
 
+from alerts import AlertSink, build_alert
 from market import (DEFAULT_BASE_URL, drop_forming_candle, get_klines,
                     klines_to_df)
 from strategy import (add_indicators, add_rsi_macd_indicators,
@@ -75,12 +76,15 @@ def _apply_strategy(df, cfg, strategy_name):
 
 
 def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None,
-                 strategy_name="ema", df=None):
+                 strategy_name="ema", df=None, alert=None):
     """Run the backtest. Returns (summary dict, trades DataFrame).
 
     Pass ``df`` (a klines DataFrame from klines_to_df) to reuse already
     fetched candles — used by compare_backtests so both variants run
     on identical data. Otherwise klines are fetched from Binance.
+    Pass ``alert`` (a callable taking one alert dict, see
+    alerts.build_alert) to emit a structured alert for every entry,
+    exit and max-daily-loss halt in the simulation; None disables it.
     """
     symbol = symbol or cfg["symbol"]
     interval = interval or cfg["interval"]
@@ -164,6 +168,11 @@ def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None,
                     "entry_price": round(entry_price, 2), "qty": round(qty, 6),
                     "pnl_usdt": round(pnl, 2), "reason": reason,
                 })
+                if alert is not None:
+                    alert(build_alert("exit", symbol, mode="backtest",
+                                      side="SELL", price=exit_price,
+                                      qty=qty, reason=reason, pnl_usdt=pnl,
+                                      cash_usdt=cash, timestamp=ts))
                 daily_pnl[day_key(ts)] = daily_pnl.get(day_key(ts), 0.0) + pnl
                 qty, entry_price, peak_price, entry_time = 0.0, 0.0, 0.0, None
         elif row["signal"] == "BUY":
@@ -174,13 +183,24 @@ def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None,
             # candle early relative to its timestamp.
             halted = daily_pnl.get(day_key(ts), 0.0) <= -max_daily_loss
             spend = cash * pos_pct
-            if not halted and spend > 0:
+            if halted:
+                if alert is not None:
+                    alert(build_alert("halt", symbol, mode="backtest",
+                                      side="BUY", price=price,
+                                      reason="max-daily-loss",
+                                      cash_usdt=cash, timestamp=ts))
+            elif spend > 0:
                 buy_qty = spend / (price * (1 + fee))
                 cash -= spend
                 qty = buy_qty
                 entry_price = price
                 peak_price = price
                 entry_time = ts
+                if alert is not None:
+                    alert(build_alert("entry", symbol, mode="backtest",
+                                      side="BUY", price=price, qty=buy_qty,
+                                      reason="signal", cash_usdt=cash,
+                                      timestamp=ts))
 
         # Mark-to-market equity AFTER this candle's trades, so the
         # drawdown reflects post-trade equity (incl. fees paid).
@@ -198,6 +218,11 @@ def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None,
             "entry_price": round(entry_price, 2), "qty": round(qty, 6),
             "pnl_usdt": round(pnl, 2), "reason": "close-at-end",
         })
+        if alert is not None:
+            alert(build_alert("exit", symbol, mode="backtest", side="SELL",
+                              price=last_price, qty=qty,
+                              reason="close-at-end", pnl_usdt=pnl,
+                              cash_usdt=cash, timestamp=df.index[-1]))
         qty = 0.0
     # Final equity point: cash after the close-at-end exit.
     equity_curve.append(cash)
@@ -257,7 +282,7 @@ def print_summary(summary):
 
 
 def compare_backtests(cfg, symbol=None, interval=None, limit=None,
-                      base_url=None):
+                      base_url=None, alert=None):
     """Run every strategy in STRATEGIES on the SAME fetched klines.
 
     Returns a list of (summary, trades) in STRATEGIES order. Fetching
@@ -274,7 +299,8 @@ def compare_backtests(cfg, symbol=None, interval=None, limit=None,
         # Fresh copy per variant: _apply_strategy adds different columns.
         summary, trades = run_backtest(cfg, symbol=symbol, interval=interval,
                                        limit=limit, base_url=base_url,
-                                       strategy_name=name, df=df.copy())
+                                       strategy_name=name, df=df.copy(),
+                                       alert=alert)
         results.append((summary, trades))
     return results
 
@@ -407,7 +433,7 @@ def aggregate_summaries(summaries):
 
 
 def run_multi_symbol_backtest(cfg, symbols=None, interval=None, limit=None,
-                              base_url=None, strategy_name="ema"):
+                              base_url=None, strategy_name="ema", alert=None):
     """Run one backtest per symbol; return (results, aggregate).
 
     ``results`` is a list of (summary, trades) in ``symbols`` order;
@@ -427,7 +453,7 @@ def run_multi_symbol_backtest(cfg, symbols=None, interval=None, limit=None,
     for symbol in symbols:
         summary, trades = run_backtest(cfg, symbol=symbol, interval=interval,
                                        limit=limit, base_url=base_url,
-                                       strategy_name=strategy_name)
+                                       strategy_name=strategy_name, alert=alert)
         results.append((summary, trades))
     return results, aggregate_summaries([s for s, _ in results])
 
@@ -513,6 +539,11 @@ def main():
     parser.add_argument("--no-trailing-stop", action="store_true",
                         help="Disable the trailing stop for this run "
                              "(compare with/without on the same data).")
+    parser.add_argument("--alerts", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Emit trade alerts (JSON lines to stdout + "
+                             "alerts.log) for this backtest; --no-alerts "
+                             "silences them (default: off for backtests).")
     parser.add_argument("--save-trades", default=None,
                         help="Optional CSV path to save the trade list "
                              "(one file per symbol / variant).")
@@ -526,11 +557,16 @@ def main():
         cfg = copy.deepcopy(cfg)
         cfg["strategy"]["trailing_stop_pct"] = 0.0
     symbols = resolve_symbols(cfg, args.symbols, args.symbol)
+    # Backtests only emit alerts with --alerts (their tables stay clean
+    # otherwise); the config switch does not turn them on here.
+    alert_cb = None
+    if args.alerts:
+        alert_cb = AlertSink(cfg, enabled=True).emit
     if args.compare:
         for symbol in symbols:
             results = compare_backtests(cfg, symbol=symbol,
                                         interval=args.interval,
-                                        limit=args.limit)
+                                        limit=args.limit, alert=alert_cb)
             print_comparison(results)
             for summary, trades in results:
                 if args.save_trades is not None and not trades.empty:
@@ -561,7 +597,7 @@ def main():
     if len(symbols) > 1:
         results, aggregate = run_multi_symbol_backtest(
             cfg, symbols=symbols, interval=args.interval, limit=args.limit,
-            strategy_name=args.strategy)
+            strategy_name=args.strategy, alert=alert_cb)
         print_multi_symbol(results, aggregate)
         for summary, trades in results:
             if args.save_trades is not None and not trades.empty:
@@ -584,7 +620,7 @@ def main():
 
     summary, trades = run_backtest(cfg, symbol=symbols[0],
                                    interval=args.interval, limit=args.limit,
-                                   strategy_name=args.strategy)
+                                   strategy_name=args.strategy, alert=alert_cb)
     print_summary(summary)
     if args.save_trades is not None and not trades.empty:
         trades.to_csv(args.save_trades, index=False)

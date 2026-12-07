@@ -95,3 +95,17 @@ paper:
   poll_seconds: 10
   # Simulated trades are appended here.
   log_file: paper_trades.csv
+
+alerts:
+  # Structured trade alerts: one JSON line per entry, exit and
+  # max-daily-loss halt, printed to stdout and appended to log_file.
+  # The JSON object is the webhook payload — POST it anywhere that
+  # accepts JSON (a Discord/Slack webhook, n8n, your own endpoint)
+  # by setting webhook_url below. Empty = no POST, alerts stay
+  # local only. A failed webhook POST never stops the bot.
+  # Paper and live mode follow `enabled` (default on); --alerts /
+  # --no-alerts override it for one run. Backtests only emit alerts
+  # with --alerts, so their result tables stay clean otherwise.
+  enabled: true
+  log_file: alerts.log
+  webhook_url: ""
