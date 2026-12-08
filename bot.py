@@ -37,6 +37,7 @@ from backtest import (STRATEGIES, compare_backtests, load_config,
                       resolve_symbols, run_backtest,
                       run_multi_symbol_backtest)
 from market import DEFAULT_BASE_URL, get_klines, get_price, klines_to_df
+from report import run as report_run
 from strategy import add_indicators, add_signals, trailing_stop_level
 
 LIVE_CONFIRM_PHRASE = "I UNDERSTAND THE RISK"
@@ -191,20 +192,31 @@ def paper_step(state, symbol, price, signal, log_trade, now, alert=None):
                                   cash_usdt=state.cash))
         else:
             spend = state.cash * state.pos_pct
-            buy_qty = spend / (price * (1 + state.fee))
-            state.cash -= spend
-            state.qty = buy_qty
-            state.entry_price = price
-            state.peak_price = price
-            state.trades += 1
-            log_trade("BUY", symbol, price, buy_qty, "signal")
-            if alert is not None:
-                alert(build_alert("entry", symbol, mode="paper", side="BUY",
-                                  price=price, qty=buy_qty, reason="signal",
-                                  cash_usdt=state.cash))
-            print(f"[{now}] {symbol} BUY {buy_qty:.6f} @ ${price:,.2f} "
-                  f"| spent ${spend:.2f} | cash ${state.cash:,.2f}")
-            action = "BUY signal"
+            # No cash, no trade: with an exhausted balance (e.g. a
+            # 100% position size spent everything on the last buy)
+            # the buy below used to open a zero-quantity "position",
+            # count a trade and write a BUY row with qty 0.000000 to
+            # the paper log. The backtester already guards this with
+            # `spend > 0`; paper mode now does the same (fixed
+            # 2026-12-08).
+            if spend <= 0:
+                print(f"[{now}] {symbol} BUY signal ignored: no cash "
+                      f"to spend.")
+            else:
+                buy_qty = spend / (price * (1 + state.fee))
+                state.cash -= spend
+                state.qty = buy_qty
+                state.entry_price = price
+                state.peak_price = price
+                state.trades += 1
+                log_trade("BUY", symbol, price, buy_qty, "signal")
+                if alert is not None:
+                    alert(build_alert("entry", symbol, mode="paper", side="BUY",
+                                      price=price, qty=buy_qty, reason="signal",
+                                      cash_usdt=state.cash))
+                print(f"[{now}] {symbol} BUY {buy_qty:.6f} @ ${price:,.2f} "
+                      f"| spent ${spend:.2f} | cash ${state.cash:,.2f}")
+                action = "BUY signal"
     return action
 
 
@@ -553,8 +565,38 @@ def main():
                         help="Emit trade alerts for this run "
                              "(default: alerts.enabled in config.yaml).")
 
+    p_report = sub.add_parser(
+        "report", help="Performance report from a trade log (no keys).")
+    p_report.add_argument("--trades", required=True,
+                          help="Trade log CSV: a backtest --save-trades "
+                               "file or a paper_trades.csv log.")
+    p_report.add_argument("--format", default=None,
+                          choices=["backtest", "paper"],
+                          help="Log format (default: auto-detect from the "
+                               "header).")
+    p_report.add_argument("--starting-balance", type=float, default=None,
+                          help="Starting balance in USDT, for total return "
+                               "and drawdown percent (default: taken from "
+                               "--summary when given).")
+    p_report.add_argument("--summary", default=None,
+                          help="Optional --save-summary JSON to cross-check "
+                               "against.")
+    p_report.add_argument("--config", default="config.yaml",
+                          help="Config file (only read for its starting "
+                               "balance when neither --starting-balance nor "
+                               "--summary is given).")
+
     args = parser.parse_args()
     cfg = load_config(args.config)
+
+    if args.mode == "report":
+        balance = args.starting_balance
+        if balance is None and args.summary is None:
+            balance = float(
+                cfg.get("account", {}).get("starting_balance_usdt", 1000.0))
+        return report_run(args.trades, format=args.format,
+                          starting_balance=balance,
+                          summary_path=args.summary)
 
     if args.mode == "backtest":
         if args.no_trailing_stop:

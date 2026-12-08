@@ -265,6 +265,46 @@ def test_paper_step():
           and state3.qty == 0.0 and state3.trades == 0)
 
 
+def test_paper_step_no_cash():
+    """A BUY signal with no cash to spend must not open a phantom
+    zero-quantity position, count a trade, or log a BUY row (fixed
+    2026-12-08 — the backtester already guarded this with
+    `spend > 0`; paper mode did not). Reachable when the balance is
+    exhausted, e.g. a 100% position size spent everything on the
+    previous buy."""
+    logged = []
+
+    def fake_log(side, symbol, price, qty, reason):
+        logged.append((side, symbol, price, qty, reason))
+
+    cfg = _paper_cfg()
+    cfg["account"] = {"starting_balance_usdt": 0.0}
+    state = TraderState(cfg)
+    check("paper: zero balance BUY is ignored, not a trade",
+          paper_step(state, "BTCUSDT", 60000.0, "BUY", fake_log,
+                     "00:00:00") == "HOLD"
+          and state.qty == 0.0 and state.trades == 0
+          and logged == [], f"logged={logged}")
+    # Organic path: 100% position size spends the whole balance on
+    # the first buy; after the position closes with nothing left
+    # (e.g. the exit returned nothing), the next BUY must be ignored.
+    cfg2 = _paper_cfg()
+    cfg2["risk"] = {"fee_pct": 0.1, "position_size_pct": 100.0,
+                    "max_daily_loss_pct": 2.0}
+    state2 = TraderState(cfg2)
+    paper_step(state2, "BTCUSDT", 60000.0, "BUY", fake_log, "00:00:01")
+    check("paper: 100% size spends the whole balance",
+          abs(state2.cash) < 0.01 and state2.trades == 1)
+    state2.qty, state2.entry_price, state2.peak_price = 0.0, 0.0, 0.0
+    state2.cash = 0.0  # exit returned nothing
+    n_logged = len(logged)
+    check("paper: exhausted balance BUY is ignored",
+          paper_step(state2, "BTCUSDT", 60000.0, "BUY", fake_log,
+                     "00:00:02") == "HOLD"
+          and state2.trades == 1 and len(logged) == n_logged,
+          f"trades={state2.trades} logged={len(logged)}")
+
+
 if __name__ == "__main__":
     test_parse_symbols()
     test_resolve_symbols()
@@ -273,7 +313,8 @@ if __name__ == "__main__":
     test_run_backtest_on_synthetic_df()
     test_run_backtest_short_data()
     test_paper_step()
-    total = 37
+    test_paper_step_no_cash()
+    total = 40
     print(f"\n{total - failures}/{total} checks passed"
           if failures == 0 else
           f"\n{total - failures}/{total} passed, {failures} FAILED")

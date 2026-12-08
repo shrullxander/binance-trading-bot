@@ -45,6 +45,10 @@ with `backtest.py --compare`.
   where all funds are fake
 - **Paper trade log** (`paper_trades.csv`) so you can review every
   simulated trade
+- **Performance report** (`bot.py report` / `report.py`): total
+  return, win rate, trade count, best / worst trade, max drawdown
+  and exits by reason from a backtest `--save-trades` CSV or a
+  `paper_trades.csv` log — see [Performance report](#performance-report)
 - **Trade alerts** (`alerts.py`): every entry, exit and max-daily-loss
   halt emits one structured JSON line to stdout and `alerts.log`,
   ready to POST to a webhook (Discord/Slack/n8n/your own endpoint) —
@@ -144,6 +148,48 @@ with the forming candle included, so their buy-and-hold numbers
 are very slightly flattered; the strategy returns are unaffected.)
 ```
 
+### Multi-symbol backtest, fresh window + performance report (2026-12-08)
+
+`python bot.py backtest` and `python bot.py backtest --compare
+--symbols BTCUSDT,ETHUSDT,SOLUSDT`, real 1h klines, starting balance
+$1,000 per symbol, 0.1% taker fee, 2% stop-loss / 4% take-profit, 1%
+trailing stop after +2%, 10% position size. EMA period 28 Oct 16:00 →
+8 Dec 02:00 UTC (971 candles); RSI + MACD period 29 Oct 01:00 → 8 Dec
+02:00 UTC (962 candles).
+
+| Metric | BTCUSDT | ETHUSDT | SOLUSDT | TOTAL |
+|---|---:|---:|---:|---:|
+| **EMA — final balance** | **$989.41 (−1.06%)** | **$989.93 (−1.01%)** | **$996.11 (−0.39%)** | **$2,975.45 (−0.82%)** |
+| EMA — buy & hold | −41.92% | −38.80% | −41.55% | −40.76% (mean) |
+| EMA — trades | 11 (2 wins / 9 losses) | 11 (4 / 7) | 9 (4 / 5) | 31 (10 / 21) |
+| EMA — win rate / max DD | 18.2% / −1.17% | 36.4% / −1.24% | 44.4% / −0.94% | 32.3% / −1.24% (worst) |
+| **RSI + MACD — final balance** | **$980.52 (−1.95%)** | **$975.02 (−2.50%)** | **$977.96 (−2.20%)** | **$2,933.50 (−2.22%)** |
+| RSI + MACD — buy & hold | −41.48% | −38.24% | −40.75% | −40.16% (mean) |
+| RSI + MACD — trades | 32 (8 / 24) | 32 (11 / 21) | 40 (13 / 27) | 104 (32 / 72) |
+| RSI + MACD — win rate / max DD | 25.0% / −2.01% | 34.4% / −3.20% | 32.5% / −2.39% | 30.8% / −3.20% (worst) |
+
+**Read this plainly: the window rolled forward another day and the
+verdict is the same — both variants still lose on every symbol.**
+BTC's EMA result is identical to the 7 Dec window to the cent
+($989.41, −1.06%, 11 trades): the extra day added no BTC trade, so
+only ETH and SOL moved the TOTAL (−0.70% → −0.82%). RSI + MACD got
+better on BTC (−2.13% → −1.95%) and worse everywhere else; it still
+trades ~3x as often as EMA (104 vs 31 trades) for a worse result.
+Both still lose far less than buy & hold (−38% to −42%). Nothing
+here justifies live trading.
+
+(Also in this update: the performance report — see
+[Performance report](#performance-report) — and a paper-mode fix:
+`paper_step` used to open a zero-quantity "position", count a trade
+and log a BUY row with qty 0.000000 when a BUY signal arrived with
+no cash to spend (e.g. a 100% position size had spent the whole
+balance). The backtester already guarded this with `spend > 0`;
+paper mode now does the same. Covered by `test_multi_symbol.py`,
+now 40 checks. The fix touches only paper mode, so the backtest
+numbers above are identical before and after it — verified by
+re-running the full multi-symbol backtest on both sides of the
+change: EMA TOTAL $2,975.45 (−0.82%) in both runs.)
+
 ### Multi-symbol backtest, fresh window + multi-symbol paper (2026-12-06)
 
 `python bot.py backtest` and `python bot.py backtest --compare
@@ -231,6 +277,42 @@ Both variants share the same fees, stop-loss / take-profit, position
 sizing and max-daily-loss halt — only the entry/exit signal logic
 differs, so the comparison is apples-to-apples (each variant drops its
 own warm-up candles, so their periods differ by a few candles).
+
+### Performance report — summarise a trade log
+
+```bash
+python bot.py report --trades backtest_trades_BTCUSDT_ema.csv
+python bot.py report --trades paper_trades.csv
+python report.py --trades backtest_trades_BTCUSDT_ema.csv \
+    --summary backtest_summary_BTCUSDT_ema.json
+```
+
+Reads a trade log and prints total return, win rate, trade count,
+best / worst trade, average win / loss, profit factor, max drawdown
+and exits by reason. Two log formats, auto-detected from the header:
+
+- **Backtest** — the round-trip CSV from `backtest.py --save-trades`
+  (`entry_time, exit_time, exit_price, entry_price, qty, pnl_usdt,
+  reason`). `--format backtest` forces it.
+- **Paper** — the per-order `paper_trades.csv` log. BUY and SELL rows
+  are paired FIFO per symbol into round trips; a SELL with no open
+  BUY is reported as unmatched and skipped, and BUYs still open at
+  the end of the log are reported as open positions, not counted as
+  trades. `--format paper` forces it.
+
+`--starting-balance` (default: the `starting_balance_usdt` in
+`config.yaml`, or from `--summary` when given) turns the total P&L
+into a return and the drawdown into a percent; without it the report
+still gives P&L in USDT. `--summary` also cross-checks the report
+against the backtest's own numbers. Two honest caveats, printed in
+the report: max drawdown here is **realised-only** — it is measured
+on the running total of closed-trade P&L, so it does not move while a
+position is open, and it can differ from the backtest summary's
+mark-to-market drawdown (BTC EMA on the 8 Dec window: −1.15%
+realised vs −1.17% mark-to-market). And per-trade `pnl_usdt` in the
+CSV is rounded to cents, so the report total can differ from the
+summary total by a few cents (−$10.60 vs −$10.59 on that same run).
+Covered by `test_report.py` (39 checks, no keys/network).
 
 ### 2. Paper trading — live prices, virtual money (default)
 
@@ -519,6 +601,14 @@ list is identical to the pre-fix run — it only corrects the curve.)
   A market SELL on the Testnet almost always fills in full, so the
   Testnet run only proves the bot works end-to-end with the new code;
   the partial-fill logic itself is proven by the mock test.
+- **Paper phantom BUY (fixed 2026-12-08):** a BUY signal arriving
+  with no cash to spend (e.g. a 100% position size had spent the
+  whole balance) opened a zero-quantity "position", counted a trade
+  and wrote a BUY row with qty 0.000000 to `paper_trades.csv`. The
+  backtester already guarded this with `spend > 0`; paper mode now
+  ignores the signal instead. Covered by `test_multi_symbol.py`
+  (now 40 checks, no keys/network). The fix touches only paper
+  mode; backtest numbers are unchanged.
 - **Paper log SELL rows (fixed 2026-12-07):** `paper_trades.csv`
   SELL rows used to log the pre-sale quantity in `position_qty`
   even though the position was already closed — the row was written
@@ -533,7 +623,9 @@ list is identical to the pre-fix run — it only corrects the curve.)
 
 | File | Purpose |
 |---|---|
-| `bot.py` | CLI: `backtest` / `paper` / `live` modes |
+| `bot.py` | CLI: `backtest` / `paper` / `live` / `report` modes |
+| `report.py` | Performance report from a backtest or paper trade log (`bot.py report`) |
+| `test_report.py` | Offline tests for the performance report (no keys/network) |
 | `alerts.py` | Trade alerts: structured JSON entry/exit/halt events to stdout, `alerts.log`, optional webhook |
 | `test_alerts.py` | Offline tests for trade alerts + the paper SELL-log fix (no keys/network) |
 | `test_partial_fill.py` | Mock tests for the live partial-fill fix (no keys/network) |
