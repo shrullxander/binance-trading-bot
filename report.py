@@ -132,6 +132,14 @@ def load_paper_trades(path):
             fee = _float(row, "fee_usdt", path, lineno)
             reason = (row.get("reason") or "").strip()
             if side == "BUY":
+                # A zero-quantity BUY opens no position: paper mode
+                # wrote such rows before the 2026-12-08 phantom-BUY
+                # fix (a BUY signal with no cash to spend). Pairing
+                # a later SELL against one divided by zero below
+                # (frac = 0 / 0) and crashed the report, so skip it
+                # here instead of opening an empty leg.
+                if qty <= 0:
+                    continue
                 open_legs.setdefault(symbol, []).append({
                     "entry_time": time_utc, "entry_price": price,
                     "qty": qty, "cost": value + fee,

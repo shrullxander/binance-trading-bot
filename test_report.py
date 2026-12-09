@@ -126,6 +126,31 @@ BTCUSDT,2026-12-08T01:00:00+00:00,SELL,11000.00,0.004000,44.00,0.04,943.96,0.006
         os.unlink(path)
 
 
+def test_paper_zero_qty_buy_skipped():
+    """A zero-quantity BUY row (paper mode's pre-2026-12-08 phantom
+    BUY) opens no leg: a later SELL pairs against the real BUY, and
+    the report does not crash dividing by the empty leg's qty."""
+    csv_text = """symbol,time_utc,side,price,qty,value_usdt,fee_usdt,cash_usdt,position_qty,reason
+BTCUSDT,2026-12-07T10:00:00+00:00,BUY,90000.00,0.000000,0.00,0.00,0.00,0.000000,signal
+BTCUSDT,2026-12-07T10:05:00+00:00,BUY,90000.00,0.001111,100.00,0.10,900.00,0.001111,signal
+BTCUSDT,2026-12-07T11:00:00+00:00,SELL,91000.00,0.001111,101.10,0.10,1001.00,0.000000,signal
+"""
+    path = _write(csv_text)
+    try:
+        trades, meta = load_paper_trades(path)
+        check("zero-qty BUY: no crash, one closed round trip",
+              len(trades) == 1, f"got {len(trades)}")
+        # (101.10 - 0.10) - (100.00 + 0.10) = +0.90
+        check("zero-qty BUY: SELL pairs against the real leg",
+              trades and trades[0]["pnl_usdt"] == 0.9,
+              f"got {trades[0]['pnl_usdt'] if trades else None}")
+        check("zero-qty BUY: no open leg or unmatched SELL left",
+              meta["open_positions"] == 0 and meta["unmatched_sells"] == 0,
+              f"got {meta}")
+    finally:
+        os.unlink(path)
+
+
 def test_build_report():
     path = _write(BACKTEST_CSV)
     try:
@@ -269,12 +294,13 @@ if __name__ == "__main__":
     test_load_backtest_trades()
     test_load_paper_trades()
     test_paper_partial_sell_splits_leg()
+    test_paper_zero_qty_buy_skipped()
     test_build_report()
     test_build_report_empty()
     test_run_cli()
     test_cross_check_with_summary()
     test_cross_check_missing_summary_keys()
-    total = 42
+    total = 45
     print(f"\n{total - failures}/{total} checks passed"
           if failures == 0 else
           f"\n{total - failures}/{total} passed, {failures} FAILED")
