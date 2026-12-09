@@ -14,6 +14,13 @@ trading and live trading.
    SELL when MACD crosses back below its signal line OR RSI reaches the
         overbought level (momentum exhausted).
 
+3. Grid (see ``grid_levels``; the engine lives in
+   backtest.run_grid_backtest): buy the dip in fixed steps.
+   ``levels // 2`` buy levels sit below the anchor price (the first
+   candle's close), spaced ``spacing_pct`` apart; each filled level
+   sells one spacing above its buy level. No indicators, no signals
+   — the grid trades every touch of a level.
+
 Exits also happen on stop-loss / take-profit (handled by the caller),
 or on the trailing stop: once the price has risen ``activation_pct``
 above the entry, the stop trails the highest price since entry by
@@ -131,6 +138,26 @@ def trailing_stop_level(entry_price, peak_price, trailing_pct,
     if peak_price < entry_price * (1.0 + activation_pct / 100.0):
         return None
     return peak_price * (1.0 - trailing_pct / 100.0)
+
+
+def grid_levels(anchor_price, levels=10, spacing_pct=1.0):
+    """Buy/sell level pairs of a spot grid anchored at ``anchor_price``.
+
+    Returns ``levels // 2`` (buy_level, sell_level) pairs, lowest
+    first: buy levels sit below the anchor, spaced ``spacing_pct``
+    apart, and each buy level's sell level is one spacing above it
+    (a lot bought at a level is sold when the price climbs one
+    spacing above that level). The anchor itself is not a level —
+    the grid only buys dips below where it started, never the
+    opening price itself.
+    """
+    n_below = levels // 2
+    step = spacing_pct / 100.0
+    out = []
+    for i in range(1, n_below + 1):
+        buy = anchor_price * (1.0 - i * step)
+        out.append((buy, buy * (1.0 + step)))
+    return out
 
 
 def latest_signal(df):

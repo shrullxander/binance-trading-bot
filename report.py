@@ -271,6 +271,21 @@ def _trade_line(label, trade):
             f"{', ' + trade['reason'] if trade['reason'] else ''})")
 
 
+def _fmt_num(value, spec):
+    """Format a number with ``spec`` (e.g. "+.2f"), or "?" when the
+    value is missing or not a number.
+
+    The cross-check below reads its figures from a --save-summary
+    JSON the user supplies; a hand-written or older summary may
+    lack a key, and formatting the "?" fallback with a numeric spec
+    used to crash the whole report with ValueError instead of
+    printing the report it already had.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return "?"
+    return format(value, spec)
+
+
 def print_report(report, meta=None, summary=None):
     """Print a performance report in the backtest-table style."""
     fmt = (meta or {}).get("format", "?")
@@ -323,21 +338,21 @@ def print_report(report, meta=None, summary=None):
         # the summary is mark-to-market, this report is realised-only.
         print("--- cross-check vs backtest summary ---")
         print(f"Summary total return: "
-              f"{summary.get('total_return_pct', '?'):+.2f}% | "
+              f"{_fmt_num(summary.get('total_return_pct'), '+.2f')}% | "
               f"report: {report['total_return_pct']:+.2f}%"
               if report["total_return_pct"] is not None
               else f"Summary total return: "
-                   f"{summary.get('total_return_pct', '?'):+.2f}%")
+                   f"{_fmt_num(summary.get('total_return_pct'), '+.2f')}%")
         print(f"Summary win rate:     "
-              f"{summary.get('win_rate_pct', '?'):.1f}% | "
+              f"{_fmt_num(summary.get('win_rate_pct'), '.1f')}% | "
               f"report: {report['win_rate_pct']:.1f}%")
         print(f"Summary max drawdown: "
-              f"{summary.get('max_drawdown_pct', '?'):.2f}% "
+              f"{_fmt_num(summary.get('max_drawdown_pct'), '.2f')}% "
               f"(mark-to-market) | report: "
               f"{report['max_drawdown_pct']:.2f}% (realised)"
               if report["max_drawdown_pct"] is not None
               else f"Summary max drawdown: "
-                   f"{summary.get('max_drawdown_pct', '?'):.2f}% "
+                   f"{_fmt_num(summary.get('max_drawdown_pct'), '.2f')}% "
                    f"(mark-to-market)")
     print("=" * 40 + "\n")
 

@@ -60,6 +60,20 @@ strategy:
     # a bearish MACD crossover.
     rsi_overbought: 70
 
+  # Grid trading (python backtest.py --strategy grid / --compare).
+  # Buys the dip: levels // 2 buy levels below the first candle's
+  # close, spaced spacing_pct apart; each filled level sells one
+  # spacing above its buy level. Each level deploys
+  # capital_per_grid_pct of the starting balance. No indicators,
+  # no signals — the grid trades every touch of a level — and no
+  # stop-loss / take-profit / trailing stop: its only exits are its
+  # sell levels and the close-at-end. The max-daily-loss halt still
+  # applies to new grid buys.
+  grid:
+    levels: 10
+    spacing_pct: 1.0
+    capital_per_grid_pct: 10.0
+
 risk:
   # Fraction of the available balance used for each single trade.
   position_size_pct: 10.0

@@ -1,9 +1,13 @@
-"""Backtester for the EMA-crossover + RSI and RSI + MACD strategies.
+"""Backtester for the EMA-crossover + RSI, RSI + MACD and grid
+strategies.
 
 Fetches historical klines from Binance's PUBLIC market-data endpoint
 (no API keys needed) and simulates the strategy candle by candle,
 including taker fees, stop-loss / take-profit / trailing-stop exits
-and a max-daily-loss halt.
+and a max-daily-loss halt. The grid strategy runs its own engine
+(run_grid_backtest): it holds one lot per grid level instead of a
+single position, so it does not go through the signal-based loop
+below.
 
 Run standalone:
     python backtest.py [--config config.yaml] [--symbol BTCUSDT]
@@ -21,10 +25,11 @@ defaults to config.yaml's `symbols` list when given there. A single
 --symbol still runs the classic one-symbol backtest.
 
 --strategy picks one variant (default: ema, the original behaviour).
---compare runs BOTH variants on the same fetched klines and prints a
+--compare runs ALL variants on the same fetched klines and prints a
 side-by-side table, so the comparison is apples-to-apples: same data,
-same fees, same stop-loss / take-profit / trailing stop, same position
-sizing — only the entry/exit signal logic differs.
+same fees, same position sizing — only the entry/exit logic differs.
+(The grid has no stop-loss / take-profit / trailing stop of its own;
+its exits are its sell levels and the close-at-end.)
 --no-trailing-stop disables the trailing stop for that run (same as
 setting strategy.trailing_stop_pct: 0 in config.yaml), so the default
 strategy can be compared with and without it on identical data.
@@ -41,10 +46,10 @@ from alerts import AlertSink, build_alert
 from market import (DEFAULT_BASE_URL, drop_forming_candle, get_klines,
                     klines_to_df)
 from strategy import (add_indicators, add_rsi_macd_indicators,
-                      add_rsi_macd_signals, add_signals,
+                      add_rsi_macd_signals, add_signals, grid_levels,
                       trailing_stop_level)
 
-STRATEGIES = ("ema", "rsi_macd")
+STRATEGIES = ("ema", "rsi_macd", "grid")
 
 
 def _apply_strategy(df, cfg, strategy_name):
@@ -69,10 +74,200 @@ def _apply_strategy(df, cfg, strategy_name):
                             strat["rsi_period"])
         df = add_signals(df, strat["rsi_overbought"])
         warmup = max(strat["ema_slow"], strat["rsi_period"]) + 2
+    elif strategy_name == "grid":
+        # No indicators and no signals: the grid is anchored at the
+        # first candle's close (see run_grid_backtest), so nothing
+        # is dropped. _apply_strategy only validates the name here;
+        # run_backtest dispatches to the grid engine below.
+        warmup = 0
     else:
         raise ValueError(f"unknown strategy {strategy_name!r} "
                          f"(expected one of {STRATEGIES})")
     return df, warmup
+
+
+def run_grid_backtest(cfg, symbol, interval, df, alert=None):
+    """Grid backtest: buy each dip level, sell one spacing above it.
+
+    The grid is anchored at the first candle's close: ``levels // 2``
+    buy levels below it (see strategy.grid_levels), each deploying
+    ``capital_per_grid_pct`` of the starting balance. A level fills
+    when a candle's low touches it (limit-order semantics — the fill
+    is at the level price, not the close); the lot sells when a later
+    candle's high touches its sell level, one spacing above the buy
+    level. A sold slot re-arms, so the same level can trade again.
+    Sells are checked before buys within a candle, so a lot bought
+    on a candle cannot sell on that same candle — but a lot sold on
+    a candle CAN rebuy on it if the candle's low touches its level
+    again: the backtester assumes the candle's full range was
+    traversed (the same convention as the stop-loss / take-profit
+    checks, which use the candle's low/high).
+
+    The grid has no stop-loss / take-profit / trailing stop — its
+    only exits are the sell levels and the close-at-end. It shares
+    the other risk controls with the signal strategies: the 0.1%
+    taker fee on both sides and the max-daily-loss halt (a losing
+    round trip only happens when ``spacing_pct`` is below twice the
+    fee, or via close-at-end, so the halt rarely fires — but it is
+    enforced on new buys all the same). Returns the same
+    (summary, trades) shape as run_backtest, plus the grid
+    parameters, so the comparison table stays apples-to-apples.
+    """
+    strat = cfg["strategy"]
+    risk = cfg["risk"]
+    grid_cfg = strat.get("grid", {}) or {}
+    levels = int(grid_cfg.get("levels", 10))
+    spacing_pct = float(grid_cfg.get("spacing_pct", 1.0))
+    capital_pct = float(grid_cfg.get("capital_per_grid_pct", 10.0))
+    start_balance = float(cfg["account"]["starting_balance_usdt"])
+    fee = float(risk.get("fee_pct", 0.1)) / 100.0
+    max_daily_loss = float(risk["max_daily_loss_pct"]) / 100.0 * start_balance
+
+    if len(df) < 1:
+        raise ValueError(
+            f"not enough candles for {symbol}: no candles fetched, "
+            f"but the grid strategy needs at least 1 to anchor on")
+    anchor = float(df["close"].iloc[0])
+    buy_levels = grid_levels(anchor, levels, spacing_pct)
+    capital = start_balance * capital_pct / 100.0
+
+    cash = start_balance
+    # One slot per buy level: None when empty, else the open lot
+    # (entry_price, sell level, qty, entry_time).
+    slots = [None] * len(buy_levels)
+    trades = []
+    equity_curve = []
+    daily_pnl = {}  # date -> realised pnl that day
+
+    def day_key(ts):
+        return ts.date().isoformat()
+
+    for ts, row in df.iterrows():
+        price = float(row["close"])
+        low = float(row["low"])
+        high = float(row["high"])
+
+        # Sells first: a filled slot whose sell level was touched
+        # sells at the level, freeing the slot (and the cash) for
+        # a later re-buy.
+        for i, slot in enumerate(slots):
+            if slot is not None and high >= slot["sell"]:
+                qty = slot["qty"]
+                proceeds = qty * slot["sell"] * (1 - fee)
+                pnl = proceeds - qty * slot["entry_price"] * (1 + fee)
+                cash += proceeds
+                trades.append({
+                    "entry_time": slot["entry_time"].isoformat(),
+                    "exit_time": ts.isoformat(),
+                    "exit_price": round(slot["sell"], 2),
+                    "entry_price": round(slot["entry_price"], 2),
+                    "qty": round(qty, 6),
+                    "pnl_usdt": round(pnl, 2), "reason": "grid-sell",
+                })
+                if alert is not None:
+                    alert(build_alert("exit", symbol, mode="backtest",
+                                      side="SELL", price=slot["sell"],
+                                      qty=qty, reason="grid-sell",
+                                      pnl_usdt=pnl, cash_usdt=cash,
+                                      timestamp=ts))
+                daily_pnl[day_key(ts)] = daily_pnl.get(day_key(ts), 0.0) + pnl
+                slots[i] = None
+
+        # Buys: every empty slot whose level this candle touched.
+        halted = daily_pnl.get(day_key(ts), 0.0) <= -max_daily_loss
+        halt_alerted = False
+        for i, (buy_level, sell_level) in enumerate(buy_levels):
+            if slots[i] is not None or low > buy_level:
+                continue
+            if halted:
+                if alert is not None and not halt_alerted:
+                    alert(build_alert("halt", symbol, mode="backtest",
+                                      side="BUY", price=price,
+                                      reason="max-daily-loss",
+                                      cash_usdt=cash, timestamp=ts))
+                    halt_alerted = True
+                continue
+            if capital <= 0 or cash < capital:
+                continue
+            buy_qty = capital / (buy_level * (1 + fee))
+            cash -= capital
+            slots[i] = {"entry_price": buy_level, "sell": sell_level,
+                        "qty": buy_qty, "entry_time": ts}
+            if alert is not None:
+                alert(build_alert("entry", symbol, mode="backtest",
+                                  side="BUY", price=buy_level, qty=buy_qty,
+                                  reason="grid-buy", cash_usdt=cash,
+                                  timestamp=ts))
+
+        # Mark-to-market equity AFTER this candle's trades.
+        holdings = sum(s["qty"] for s in slots if s is not None)
+        equity_curve.append(cash + holdings * price)
+
+    # Close any open lots at the last close (for reporting only).
+    if any(s is not None for s in slots):
+        last_price = float(df["close"].iloc[-1])
+        for slot in slots:
+            if slot is None:
+                continue
+            proceeds = slot["qty"] * last_price * (1 - fee)
+            pnl = (proceeds
+                   - slot["qty"] * slot["entry_price"] * (1 + fee))
+            cash += proceeds
+            trades.append({
+                "entry_time": slot["entry_time"].isoformat(),
+                "exit_time": df.index[-1].isoformat(),
+                "exit_price": round(last_price, 2),
+                "entry_price": round(slot["entry_price"], 2),
+                "qty": round(slot["qty"], 6),
+                "pnl_usdt": round(pnl, 2), "reason": "close-at-end",
+            })
+            if alert is not None:
+                alert(build_alert("exit", symbol, mode="backtest",
+                                  side="SELL", price=last_price,
+                                  qty=slot["qty"], reason="close-at-end",
+                                  pnl_usdt=pnl, cash_usdt=cash,
+                                  timestamp=df.index[-1]))
+    # Final equity point: cash after the close-at-end exits.
+    equity_curve.append(cash)
+
+    closed = trades
+    wins = [t for t in closed if t["pnl_usdt"] > 0]
+    losses = [t for t in closed if t["pnl_usdt"] <= 0]
+    equity = pd.Series(equity_curve)
+    peak = equity.cummax()
+    max_dd = float(((equity - peak) / peak.replace(0, float("nan"))).min() * 100.0)
+    first_close = float(df["close"].iloc[0])
+    last_close = float(df["close"].iloc[-1])
+    buy_hold = (last_close / first_close - 1.0) * 100.0
+
+    summary = {
+        "strategy": "grid",
+        "symbol": symbol,
+        "interval": interval,
+        "candles": int(len(df)),
+        "period_start": df.index[0].isoformat(),
+        "period_end": df.index[-1].isoformat(),
+        # The grid uses no trailing stop; the keys are kept so the
+        # shared print_summary shows it as off.
+        "trailing_stop_pct": 0.0,
+        "trailing_activation_pct": float(
+            strat.get("trailing_activation_pct", 2.0)),
+        "grid_levels": levels,
+        "grid_spacing_pct": spacing_pct,
+        "grid_capital_per_grid_pct": capital_pct,
+        "grid_anchor_price": round(anchor, 2),
+        "starting_balance_usdt": start_balance,
+        "final_balance_usdt": round(cash, 2),
+        "total_return_pct": round((cash / start_balance - 1.0) * 100.0, 2),
+        "buy_and_hold_pct": round(buy_hold, 2),
+        "trades": len(closed),
+        "wins": len(wins),
+        "losses": len(losses),
+        "win_rate_pct": round(100.0 * len(wins) / len(closed), 2) if closed else 0.0,
+        "max_drawdown_pct": round(max_dd, 2) if pd.notna(max_dd) else 0.0,
+        "total_pnl_usdt": round(cash - start_balance, 2),
+    }
+    return summary, pd.DataFrame(trades)
 
 
 def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None,
@@ -115,12 +310,22 @@ def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None,
     # small --limit) the slice below used to come back empty and the
     # summary crashed with a bare IndexError. Fail loudly instead.
     if len(df) <= warmup:
+        if warmup == 0:
+            raise ValueError(
+                f"not enough candles for {symbol}: no candles fetched, "
+                f"but the {strategy_name} strategy needs at least 1 "
+                f"to anchor on (fetch more with --limit, or use a "
+                f"symbol with more history)")
         raise ValueError(
             f"not enough candles for {symbol}: {len(df)} fetched, but the "
             f"{strategy_name} indicators need {warmup} warm-up candles "
             f"before the first signal (fetch more with --limit, or use a "
             f"symbol with more history)")
     df = df.iloc[warmup:]
+    if strategy_name == "grid":
+        # The grid holds one lot per level, not a single position,
+        # so it runs its own engine on the same (warm-up-free) frame.
+        return run_grid_backtest(cfg, symbol, interval, df, alert=alert)
 
     cash = start_balance
     qty = 0.0
@@ -311,8 +516,10 @@ def print_comparison(results):
     first = summaries[0]
     print(f"\n===== Strategy comparison: {first['symbol']} "
           f"{first['interval']} =====")
-    print("Same fetched klines for both; each variant drops its own "
-          "warm-up candles, so periods differ by a few candles.")
+    print("Same fetched klines for every variant; each variant drops "
+          "its own warm-up candles, so periods differ by a few "
+          "candles (the grid drops none — it anchors at the first "
+          "candle).")
     trail = first.get("trailing_stop_pct", 0.0)
     act = first.get("trailing_activation_pct", 0.0)
     print("Trailing stop: "
@@ -520,7 +727,7 @@ def _suffixed_symbol(path, symbol, strategy_name=None):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Backtest the EMA+RSI and RSI+MACD strategies.")
+        description="Backtest the EMA+RSI, RSI+MACD and grid strategies.")
     parser.add_argument("--config", default="config.yaml")
     parser.add_argument("--symbol", default=None,
                         help="Single symbol (default: config symbol).")
@@ -533,7 +740,7 @@ def main():
     parser.add_argument("--strategy", default="ema", choices=STRATEGIES,
                         help="Which variant to run (default: ema).")
     parser.add_argument("--compare", action="store_true",
-                        help="Run both variants on the same klines and "
+                        help="Run all variants on the same klines and "
                              "print a side-by-side comparison "
                              "(per symbol when --symbols is given).")
     parser.add_argument("--no-trailing-stop", action="store_true",

@@ -532,7 +532,7 @@ def main():
     p_back.add_argument("--strategy", default="ema", choices=STRATEGIES,
                         help="Which variant to run (default: ema).")
     p_back.add_argument("--compare", action="store_true",
-                        help="Run both variants on the same klines and "
+                        help="Run all variants on the same klines and "
                              "print a side-by-side comparison.")
     p_back.add_argument("--no-trailing-stop", action="store_true",
                         help="Disable the trailing stop for this run.")

@@ -238,6 +238,32 @@ def test_cross_check_with_summary():
         os.unlink(summary_path)
 
 
+def test_cross_check_missing_summary_keys():
+    """A --summary JSON missing the cross-checked numbers must not
+    crash the report: the old code formatted the "?" fallback with
+    a numeric spec (ValueError: Unknown format code 'f'), killing
+    a report it already had. Missing figures now print as "?"."""
+    trades_path = _write(BACKTEST_CSV)
+    summary = {"starting_balance_usdt": 1000.0}  # no return/win/DD keys
+    fd, summary_path = tempfile.mkstemp(suffix=".json")
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(summary, fh)
+    try:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = run(trades_path, summary_path=summary_path)
+        out = buf.getvalue()
+        check("summary: missing keys still exit 0", code == 0, f"got {code}")
+        check("summary: missing return prints ?",
+              "Summary total return: ?%" in out, out)
+        check("summary: missing win rate / drawdown print ?",
+              "Summary win rate:     ?%" in out
+              and "Summary max drawdown: ?%" in out, out)
+    finally:
+        os.unlink(trades_path)
+        os.unlink(summary_path)
+
+
 if __name__ == "__main__":
     test_detect_format()
     test_load_backtest_trades()
@@ -247,7 +273,8 @@ if __name__ == "__main__":
     test_build_report_empty()
     test_run_cli()
     test_cross_check_with_summary()
-    total = 39
+    test_cross_check_missing_summary_keys()
+    total = 42
     print(f"\n{total - failures}/{total} checks passed"
           if failures == 0 else
           f"\n{total - failures}/{total} passed, {failures} FAILED")

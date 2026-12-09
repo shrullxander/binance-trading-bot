@@ -5,10 +5,11 @@ strategy on real historical data, **paper trade** it against live prices
 with virtual money, and — only if you explicitly enable it — **live trade**
 it with real orders.
 
-Strategy: **EMA fast/slow crossover with an RSI filter** (default), or
-the **RSI + MACD** variant — plus stop-loss, take-profit, per-trade
-position sizing and a max-daily-loss halt. Run both on the same data
-with `backtest.py --compare`.
+Strategy: **EMA fast/slow crossover with an RSI filter** (default),
+the **RSI + MACD** variant, or the **grid** variant — plus
+stop-loss, take-profit, per-trade position sizing and a
+max-daily-loss halt. Run all three on the same data with
+`backtest.py --compare`.
 
 > ⚠️ **Risk warning — read this first.**
 > Trading cryptocurrency carries a substantial risk of loss and is not
@@ -28,6 +29,10 @@ with `backtest.py --compare`.
 - **EMA crossover + RSI filter** strategy, fully tunable in `config.yaml`
 - **RSI + MACD strategy variant** (`--strategy rsi_macd`) with a
   side-by-side backtest comparison (`--compare`) against the EMA default
+- **Grid trading strategy** (`--strategy grid`): 10 levels at 1%
+  spacing, 10% of the balance per level — buys each 1% dip below
+  the starting price and sells one spacing above it; also covered
+  by `--compare` and the multi-symbol backtest
 - **Multi-symbol backtests** (`--symbols BTCUSDT,ETHUSDT,SOLUSDT` or
   the `symbols` list in `config.yaml`): one run per symbol, each with
   the full starting balance, plus a combined total
@@ -189,6 +194,58 @@ now 40 checks. The fix touches only paper mode, so the backtest
 numbers above are identical before and after it — verified by
 re-running the full multi-symbol backtest on both sides of the
 change: EMA TOTAL $2,975.45 (−0.82%) in both runs.)
+
+### Grid trading strategy — first backtest (2026-12-09)
+
+`python bot.py backtest --strategy grid` and `python bot.py backtest
+--compare --symbol BTCUSDT`, real 1h klines, starting balance
+$1,000 per symbol, 0.1% taker fee, grid 10 levels / 1.0% spacing /
+10% of the balance per level. Grid period 28 Oct 12:00 → 9 Dec
+02:00 UTC (999 candles); EMA period 29 Oct 16:00 → 9 Dec 02:00 UTC
+(971 candles); RSI + MACD period 30 Oct 01:00 → 9 Dec 02:00 UTC
+(962 candles).
+
+| Metric | BTCUSDT | ETHUSDT | SOLUSDT | TOTAL |
+|---|---:|---:|---:|---:|
+| **Grid — final balance** | **$813.28 (−18.67%)** | **$830.92 (−16.91%)** | **$806.54 (−19.35%)** | **$2,450.74 (−18.31%)** |
+| Grid — buy & hold | −41.75% | −39.57% | −41.82% | −41.05% (mean) |
+| Grid — trades | 22 (17 wins / 5 losses) | 30 (25 / 5) | 14 (9 / 5) | 66 (51 / 15) |
+| Grid — win rate / max DD | 77.3% / −23.32% | 83.3% / −21.35% | 64.3% / −22.12% | 77.3% / −23.32% (worst) |
+| **EMA — final balance** | **$987.87 (−1.21%)** | **$994.29 (−0.57%)** | **$996.11 (−0.39%)** | **$2,978.27 (−0.72%)** |
+| EMA — buy & hold | −42.12% | −39.90% | −42.03% | −41.35% (mean) |
+| EMA — trades | 12 (2 wins / 10 losses) | 9 (4 / 5) | 9 (4 / 5) | 30 (10 / 20) |
+| EMA — win rate / max DD | 16.7% / −1.32% | 44.4% / −1.03% | 44.4% / −0.93% | 33.3% / −1.32% (worst) |
+| **RSI + MACD — final balance** | **$980.94 (−1.91%)** | **$970.28 (−2.97%)** | **$972.74 (−2.73%)** | **$2,923.96 (−2.53%)** |
+| RSI + MACD — buy & hold | −38.79% | −35.58% | −37.14% | −37.17% (mean) |
+| RSI + MACD — trades | 33 (8 wins / 25 losses) | 33 (10 / 23) | 41 (12 / 29) | 107 (30 / 77) |
+| RSI + MACD — win rate / max DD | 24.2% / −1.95% | 30.3% / −3.47% | 29.3% / −2.73% | 28.0% / −3.47% (worst) |
+
+**Read this plainly: the grid loses by far the most — −18.31%
+total against −0.72% (EMA) and −2.53% (RSI + MACD) — and it does
+it with the best win rate in the repo (77.3%).** The 51 winning
+trades are all the same +$0.80 scalp (1% spacing minus 0.2%
+round-trip fees); the 15 losing trades are the five bag-holding
+lots per symbol, closed at the end for about −$40 each (BTC's
+worst: −$41.28, entered 5 Nov, closed 9 Dec). The grid buys every
+1% dip in a market that fell ~40% and never came back, so by 5 Nov
+all five buy levels on BTC were filled and $500 sat in falling
+coins until the end. A 77% win rate made of eighty-cent wins cannot
+pay for forty-dollar bags — profit factor 0.07 on BTC
+(`bot.py report` on the grid trade log). The grid is a
+range-trading strategy and this window is a waterfall; it would
+need a sideways market, wider spacing, or a stop on the whole grid
+to survive a trend like this. Nothing here justifies live trading —
+least of all the grid.
+
+(Also fixed in this update: `bot.py report --summary` used to crash
+with `ValueError: Unknown format code 'f'` when the summary JSON
+lacked one of the cross-checked numbers — the `"?"` fallback was
+formatted with a numeric spec. Missing figures now print as `?`
+and the report prints. Covered by `test_report.py`, now 42 checks.
+The fix touches only the report's cross-check print lines, which
+the backtester never calls, so it cannot change any backtest
+number above. The grid itself is covered by `test_grid.py`,
+29 checks, no keys/network.)
 
 ### Multi-symbol backtest, fresh window + multi-symbol paper (2026-12-06)
 
@@ -422,6 +479,9 @@ IP whitelist if your IP is static. The bot never prints or logs your keys.
 | `strategy.rsi_macd.rsi_period` | `14` | RSI period (RSI+MACD variant) |
 | `strategy.rsi_macd.rsi_oversold` | `30` | BUY only when RSI is above this |
 | `strategy.rsi_macd.rsi_overbought` | `70` | SELL when RSI reaches this; BUY only below it |
+| `strategy.grid.levels` | `10` | Total grid levels: `levels // 2` buy levels below the anchor price (the first candle's close), spaced `spacing_pct` apart |
+| `strategy.grid.spacing_pct` | `1.0` | Distance between adjacent grid levels, in percent; each filled level sells one spacing above its buy level |
+| `strategy.grid.capital_per_grid_pct` | `10.0` | % of the starting balance deployed per filled grid level |
 | `strategy.stop_loss_pct` | `2.0` | Exit at −2% from entry |
 | `strategy.take_profit_pct` | `4.0` | Exit at +4% from entry |
 | `strategy.trailing_stop_pct` | `1.0` | Trailing stop distance below the peak since entry; `0` disables it |
@@ -457,7 +517,25 @@ IP whitelist if your IP is static. The bot never prints or logs your keys.
   reaches the overbought level (momentum exhausted), or when the price
   hits the stop-loss / take-profit.
 
-Both variants share the same risk controls:
+### Grid (`--strategy grid`)
+
+- **Buy** when a candle's low touches an empty buy level below the
+  anchor price (the first candle's close): the lot fills at the
+  level price, deploying `capital_per_grid_pct` of the starting
+  balance.
+- **Sell** when a later candle's high touches that lot's sell
+  level, one spacing above its buy level. The slot re-arms, so the
+  same level can trade again — including in the same candle, when
+  the candle's range covers both the sell level and the buy level
+  below it (the backtester assumes the full range was traversed,
+  the same convention as the stop-loss / take-profit checks).
+- **No stop-loss / take-profit / trailing stop**: the only exits
+  are the sell levels and the close-at-end. The max-daily-loss
+  halt still applies to new grid buys, and the 0.1% fee applies on
+  both sides — so a round trip nets `spacing_pct` minus 0.2% in
+  fees, and a spacing below 0.2% loses money on every round trip.
+
+Both signal variants share the same risk controls:
 
 - **Position size**: each buy uses `position_size_pct` of the available
   balance, so no single trade risks everything.
@@ -631,6 +709,7 @@ list is identical to the pre-fix run — it only corrects the curve.)
 | `test_partial_fill.py` | Mock tests for the live partial-fill fix (no keys/network) |
 | `test_multi_symbol.py` | Offline tests for multi-symbol backtests + the forming-candle fix, the short-data warm-up guard, and the multi-symbol paper step (no keys/network) |
 | `backtest.py` | Backtest engine (also runnable standalone); `--strategy` / `--compare` / `--symbols` |
+| `test_grid.py` | Offline tests for the grid strategy (no keys/network) |
 | `strategy.py` | EMA + RSI and RSI + MACD indicators and signals |
 | `market.py` | Public Binance market-data helpers |
 | `config.yaml` | All strategy, risk and account settings |
