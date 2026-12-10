@@ -612,6 +612,15 @@ def aggregate_summaries(summaries):
     drawdown (the combined equity curve is not tracked, so no
     portfolio-level drawdown is claimed).
     """
+    if not summaries:
+        # An empty symbol list used to crash here with a bare
+        # IndexError on summaries[0] (and the same in
+        # run_multi_symbol_backtest / print_multi_symbol below) —
+        # e.g. a caller filtering the config symbol list down to
+        # nothing. Fail with a message naming the cause instead.
+        raise ValueError(
+            "aggregate_summaries needs at least one per-symbol "
+            "summary (got an empty list — no symbols to aggregate)")
     n = len(summaries)
     starting = sum(s["starting_balance_usdt"] for s in summaries)
     final = sum(s["final_balance_usdt"] for s in summaries)
@@ -656,6 +665,11 @@ def run_multi_symbol_backtest(cfg, symbols=None, interval=None, limit=None,
         symbols = resolve_symbols(cfg)
     elif isinstance(symbols, str):
         symbols = parse_symbols(symbols)
+    if not symbols:
+        raise ValueError(
+            "run_multi_symbol_backtest needs at least one symbol "
+            "(got an empty list — check the symbols passed in, or "
+            "the `symbols` list in config.yaml)")
     results = []
     for symbol in symbols:
         summary, trades = run_backtest(cfg, symbol=symbol, interval=interval,
@@ -667,6 +681,10 @@ def run_multi_symbol_backtest(cfg, symbols=None, interval=None, limit=None,
 
 def print_multi_symbol(results, aggregate):
     """Print a per-symbol table plus the combined total."""
+    if not results:
+        raise ValueError(
+            "print_multi_symbol needs at least one result (got an "
+            "empty list — no symbols were backtested)")
     summaries = [s for s, _ in results]
     first = summaries[0]
     print(f"\n===== Multi-symbol backtest [{first['strategy']}]: "

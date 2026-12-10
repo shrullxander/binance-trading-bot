@@ -5,6 +5,8 @@ Usage:
     python bot.py paper [--config config.yaml] [--iterations N]
                         [--poll-seconds S]
     python bot.py live [--config config.yaml]
+    python bot.py tune [--strategy ema|rsi_macd|both] [--symbol BTCUSDT]
+    python bot.py report --trades backtest_trades.csv
 
 Modes
 -----
@@ -39,6 +41,8 @@ from backtest import (STRATEGIES, compare_backtests, load_config,
 from market import DEFAULT_BASE_URL, get_klines, get_price, klines_to_df
 from report import run as report_run
 from strategy import add_indicators, add_signals, trailing_stop_level
+from tune import add_tune_arguments
+from tune import run_from_args as tune_run
 
 LIVE_CONFIRM_PHRASE = "I UNDERSTAND THE RISK"
 
@@ -586,6 +590,12 @@ def main():
                                "balance when neither --starting-balance nor "
                                "--summary is given).")
 
+    p_tune = sub.add_parser(
+        "tune",
+        help="Grid-sweep strategy parameters over real klines and "
+             "rank the combinations by backtest return (no keys).")
+    add_tune_arguments(p_tune)
+
     args = parser.parse_args()
     cfg = load_config(args.config)
 
@@ -597,6 +607,9 @@ def main():
         return report_run(args.trades, format=args.format,
                           starting_balance=balance,
                           summary_path=args.summary)
+
+    if args.mode == "tune":
+        return tune_run(args, cfg)
 
     if args.mode == "backtest":
         if args.no_trailing_stop:

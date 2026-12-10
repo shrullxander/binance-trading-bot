@@ -33,6 +33,12 @@ max-daily-loss halt. Run all three on the same data with
   spacing, 10% of the balance per level — buys each 1% dip below
   the starting price and sells one spacing above it; also covered
   by `--compare` and the multi-symbol backtest
+- **Parameter tuning** (`bot.py tune` / `tune.py`): grid-sweep EMA
+  windows, RSI thresholds, MACD settings, stop-loss / take-profit
+  and trailing-stop parameters over the same real klines and print
+  a ranked table (total return, win rate, profit factor, max
+  drawdown, trades) with the best set per strategy — see
+  [Parameter tuning](#parameter-tuning)
 - **Multi-symbol backtests** (`--symbols BTCUSDT,ETHUSDT,SOLUSDT` or
   the `symbols` list in `config.yaml`): one run per symbol, each with
   the full starting balance, plus a combined total
@@ -105,6 +111,12 @@ python backtest.py --compare --symbols BTCUSDT,ETHUSDT
 # same data — the summary also records the trailing-stop settings):
 python backtest.py --no-trailing-stop
 python bot.py backtest --no-trailing-stop
+# Grid-sweep strategy parameters on the same real klines and rank
+# the combinations by return (24 EMA + 16 RSI+MACD combos by
+# default, ~5 seconds on 1000 candles):
+python bot.py tune --symbol BTCUSDT
+python bot.py tune --strategy ema --ema-fast 8,12,20 --ema-slow 26,50
+python tune.py --symbol BTCUSDT --save-json tune_results.json
 
 ### Multi-symbol backtest — BTC, ETH, SOL (2026-12-05)
 
@@ -246,6 +258,138 @@ The fix touches only the report's cross-check print lines, which
 the backtester never calls, so it cannot change any backtest
 number above. The grid itself is covered by `test_grid.py`,
 29 checks, no keys/network.)
+
+### Parameter tuning + fresh multi-symbol backtest (2026-12-10)
+
+`python bot.py tune --symbol BTCUSDT` (klines fetched once, closed
+candles only) and `python bot.py backtest` / `--compare --symbols
+BTCUSDT,ETHUSDT,SOLUSDT`, real 1h klines, starting balance $1,000
+per symbol, 0.1% taker fee, 2% stop-loss / 4% take-profit, 10%
+position size. Backtest window 30 Oct 16:00 → 10 Dec 02:00 UTC
+(EMA 971 candles; RSI + MACD 962; grid 999). Tuning window is the
+same fetched klines; each combination drops its own warm-up, so
+EMA rows span 947–971 candles and RSI + MACD rows 957–962.
+
+**Tuning — EMA, best 5 of 24** (buy & hold −36.97%):
+
+| # | Parameters | Return | Win rate | PF | Max DD | Trades |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 | fast=12 slow=50 ob=60 trail=off | **+0.38%** | 100.0% | — | −0.06% | 1 |
+| 2 | fast=8 slow=50 ob=60 trail=off | +0.24% | 33.3% | 2.83 | −0.29% | 3 |
+| 3 | fast=12 slow=50 ob=70 trail=1@2 | +0.22% | 50.0% | 1.39 | −0.40% | 8 |
+| 4 | fast=12 slow=50 ob=60 trail=1@2 | +0.08% | 100.0% | — | −0.06% | 1 |
+| 5 | fast=8 slow=26 ob=60 trail=off | +0.00% | 23.1% | 1.00 | −1.13% | 13 |
+
+The shipped default (fast=12 slow=26 ob=60 trail=1@2) ranks 22nd
+of 24 at −0.86% — the same number the plain backtest prints, which
+is the consistency check that tuning runs the same engine. Range
+across all 24: +0.38% to −1.24%.
+
+**Tuning — RSI + MACD, best 5 of 16** (buy & hold −36.77%):
+
+| # | Parameters | Return | Win rate | PF | Max DD | Trades |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 | macd=12/26/14 os=30 trail=off | **−0.61%** | 30.8% | 0.76 | −1.71% | 26 |
+| 2 | macd=9/26/14 os=25 trail=off | −0.72% | 23.3% | 0.73 | −1.69% | 30 |
+| 3 | macd=9/26/14 os=30 trail=off | −0.72% | 23.3% | 0.73 | −1.69% | 30 |
+| 4 | macd=12/26/14 os=25 trail=off | −0.83% | 29.6% | 0.70 | −1.76% | 27 |
+| 5 | macd=12/26/14 os=30 trail=1@2 | −1.09% | 34.6% | 0.57 | −1.85% | 26 |
+
+The shipped default (macd=12/26/9 os=30 trail=1@2) ranks 11th of
+16 at −1.79%. Every RSI + MACD combination loses; a 14-period
+signal line beats 9 in all 8 head-to-head pairs, and trailing-off
+beats trailing-on in all 8.
+
+**Read this plainly: the tuning found no edge, only noise.** The
+best EMA set (+0.38%) made exactly one trade — a single winning
+trade is not a strategy, it is a coin flip that landed well — and
+the next two best made 3 and 8 trades. The slow=50 window looks
+better than slow=26 (the top 4 are all slow=50), but the whole
+spread from best to worst is 1.6 points on a window where buy &
+hold fell 37%, so none of this clears a "better than luck" bar.
+The config defaults are **unchanged**: a tuned set should first
+prove itself on a different window (`tune` again with another
+`--limit`) before it earns a place in `config.yaml`. Full ranked
+tables: `bot.py tune --save-json tune_results.json`.
+
+**Fresh multi-symbol backtest, same window:**
+
+| Metric | BTCUSDT | ETHUSDT | SOLUSDT | TOTAL |
+|---|---:|---:|---:|---:|
+| **EMA — final balance** | **$991.42 (−0.86%)** | **$995.45 (−0.46%)** | **$998.90 (−0.11%)** | **$2,985.77 (−0.47%)** |
+| EMA — buy & hold | −36.74% | −33.66% | −35.67% | −35.36% (mean) |
+| EMA — trades | 12 (3 wins / 9 losses) | 10 (5 / 5) | 9 (5 / 4) | 31 (13 / 18) |
+| EMA — win rate / max DD | 25.0% / −1.31% | 50.0% / −1.03% | 55.6% / −0.80% | 41.9% / −1.31% (worst) |
+| **RSI + MACD — final balance** | **$982.12 (−1.79%)** | **$970.80 (−2.92%)** | **$976.89 (−2.31%)** | **$2,929.81 (−2.34%)** |
+| RSI + MACD — buy & hold | −36.79% | −33.98% | −36.86% | −35.88% (mean) |
+| RSI + MACD — trades | 32 (8 / 24) | 33 (10 / 23) | 40 (13 / 27) | 105 (31 / 74) |
+| RSI + MACD — win rate / max DD | 25.0% / −1.96% | 30.3% / −3.49% | 32.5% / −2.57% | 29.5% / −3.49% (worst) |
+| **Grid — final balance** | **$825.66 (−17.43%)** | **$844.95 (−15.50%)** | **$823.77 (−17.62%)** | **$2,494.38 (−16.85%)** |
+| Grid — buy & hold | −38.88% | −36.22% | −39.25% | −38.12% (mean) |
+| Grid — trades | 19 (14 / 5) | 26 (21 / 5) | 19 (14 / 5) | 64 (49 / 15) |
+| Grid — win rate / max DD | 73.7% / −23.09% | 80.8% / −21.04% | 73.7% / −21.73% | 76.6% / −23.09% (worst) |
+
+The window rolled forward a day and the verdict is unchanged:
+every variant still loses on every symbol, EMA still loses least
+(−0.47% total, its best window yet — SOL at −0.11% with a 55.6%
+win rate), RSI + MACD still trades ~3x as often for a worse
+result, and the grid still bleeds the most (−16.85%) with the best
+win rate (76.6%). All three still lose far less than buy & hold
+(−34% to −39%). Nothing here justifies live trading.
+
+(Also in this update: the tuning command itself — see
+[Parameter tuning](#parameter-tuning) below — and a fix:
+`aggregate_summaries`, `run_multi_symbol_backtest` and
+`print_multi_symbol` used to crash with a bare `IndexError`
+when given an empty symbol list (e.g. a caller filtering the
+config list down to nothing); they now raise `ValueError`
+naming the cause. Covered by `test_tune.py`, now 37 checks;
+the full suite is 183 checks. The fix touches only the
+empty-list guard, so the backtest numbers above are identical
+before and after it.)
+
+### Parameter tuning
+
+```bash
+python bot.py tune --symbol BTCUSDT
+python bot.py tune --strategy ema --ema-fast 8,12,20 --ema-slow 26,50
+python tune.py --symbol BTCUSDT --save-json tune_results.json
+```
+
+Grid-sweeps strategy parameters on the same fetched klines (loaded
+once, closed candles only) and prints a ranked table per strategy:
+total return, win rate, profit factor, max drawdown and trade count,
+plus the best parameter set per strategy. Sweepable parameters:
+
+- **EMA**: `--ema-fast`, `--ema-slow`, `--rsi-period`,
+  `--rsi-overbought`, `--stop-loss`, `--take-profit`, `--trailing`
+  (distance; `0` = off), `--trailing-activation`.
+- **RSI + MACD**: `--macd-fast`, `--macd-slow`, `--macd-signal`,
+  `--rsi-period`, `--rsi-oversold`, `--rsi-macd-overbought`, plus
+  the same exit flags.
+
+Defaults sweep 24 EMA combinations (fast 8/12/20, slow 26/50,
+overbought 60/70, trailing off/1%) and 16 RSI + MACD combinations
+(MACD fast 9/12, signal 9/14, oversold 25/30, trailing off/1%) —
+40 runs, ~5 seconds on 1000 candles. `--max-combos` (default 200)
+refuses a grid bigger than that instead of running for an hour;
+narrow the lists or raise it to sweep more finely. `--save-json`
+writes the full ranked results (one entry per strategy, best first)
+to a JSON file. Every combination shares the same fees, position
+sizing and max-daily-loss halt as the backtest — only the swept
+parameters differ — and the default-config combination reproduces
+the plain backtest exactly, so tuning is the same engine with the
+parameters moved. Covered by `test_tune.py` (37 checks, no
+keys/network): grid construction and size cap, parameter
+application (and that the base config is never mutated), profit
+factor, ranking / determinism / consistency with `run_backtest` on
+synthetic data, and the empty-symbol-list fix above.
+
+One warning, worth repeating: tuning picks the best parameters *on
+this window*. A set that wins here by a tenth of a percent is
+usually noise, not an edge — check a tuned set on a different
+window before trusting it, the way the defaults were checked
+before they were adopted.
 
 ### Multi-symbol backtest, fresh window + multi-symbol paper (2026-12-06)
 
@@ -710,6 +854,8 @@ list is identical to the pre-fix run — it only corrects the curve.)
 | `test_multi_symbol.py` | Offline tests for multi-symbol backtests + the forming-candle fix, the short-data warm-up guard, and the multi-symbol paper step (no keys/network) |
 | `backtest.py` | Backtest engine (also runnable standalone); `--strategy` / `--compare` / `--symbols` |
 | `test_grid.py` | Offline tests for the grid strategy (no keys/network) |
+| `tune.py` | Parameter tuning: grid-sweep EMA / RSI + MACD parameters over the same klines and rank the combinations (`bot.py tune` / `tune.py`) |
+| `test_tune.py` | Offline tests for parameter tuning + the empty-symbol-list fix (no keys/network) |
 | `strategy.py` | EMA + RSI and RSI + MACD indicators and signals |
 | `market.py` | Public Binance market-data helpers |
 | `config.yaml` | All strategy, risk and account settings |
