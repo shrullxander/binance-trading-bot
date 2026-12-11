@@ -25,9 +25,75 @@ Exits also happen on stop-loss / take-profit (handled by the caller),
 or on the trailing stop: once the price has risen ``activation_pct``
 above the entry, the stop trails the highest price since entry by
 ``trailing_stop_pct`` (see ``trailing_stop_level``).
+
+ATR exits (see ``compute_atr`` / ``atr_exit_levels``): when the
+``atr`` section of the config is enabled, the fixed stop-loss /
+take-profit percents are replaced by levels derived from the
+Average True Range frozen at entry — stop at
+``entry - stop_mult * ATR`` and take-profit at
+``entry + take_profit_mult * ATR`` — so the exits widen in volatile
+markets and tighten in calm ones instead of using one fixed percent
+for every regime. The trailing stop still applies on top, and the
+exit priority stays stop-loss → trailing stop → take-profit → signal.
 """
 
+import math
+
 import pandas as pd
+
+
+def compute_atr(high, low, close, period=14):
+    """Average True Range using Wilder's smoothing.
+
+    True range is max(high - low, |high - prev_close|,
+    |low - prev_close|) per candle; ATR is its exponentially
+    smoothed average (alpha = 1 / period, same convention as
+    compute_rsi). The first ``period - 1`` values are NaN — the
+    caller must have at least ``period`` candles of history
+    (the backtester folds ``period`` into the warm-up) or treat a
+    NaN ATR as "unavailable" and fall back to the fixed exits.
+    """
+    prev_close = close.shift(1)
+    tr = pd.concat([
+        high - low,
+        (high - prev_close).abs(),
+        (low - prev_close).abs(),
+    ], axis=1).max(axis=1)
+    return tr.ewm(alpha=1.0 / period, min_periods=period,
+                  adjust=False).mean()
+
+
+def add_atr(df, atr_period=14):
+    """Add an 'atr' column to a candle DataFrame."""
+    out = df.copy()
+    out["atr"] = compute_atr(out["high"], out["low"], out["close"],
+                             period=atr_period)
+    return out
+
+
+def atr_exit_levels(entry_price, atr, stop_mult, take_profit_mult):
+    """ATR-based stop-loss / take-profit prices for a long position.
+
+    Returns (stop_price, take_profit_price): the stop sits
+    ``stop_mult`` ATRs below the entry and the take-profit
+    ``take_profit_mult`` ATRs above it. Returns (None, None) when
+    the ATR is missing / not positive or either multiple is not
+    positive — the caller then falls back to the fixed percent
+    exits instead of trading on a meaningless level.
+    """
+    if atr is None or stop_mult is None or take_profit_mult is None:
+        return None, None
+    try:
+        atr = float(atr)
+        stop_mult = float(stop_mult)
+        take_profit_mult = float(take_profit_mult)
+    except (TypeError, ValueError):
+        return None, None
+    if (math.isnan(atr) or atr <= 0 or stop_mult <= 0
+            or take_profit_mult <= 0):
+        return None, None
+    return (entry_price - stop_mult * atr,
+            entry_price + take_profit_mult * atr)
 
 
 def compute_rsi(close, period=14):

@@ -22,6 +22,10 @@ Max drawdown here is computed from the *realised* P&L curve (the
 running total of closed-trade P&L), not from a mark-to-market equity
 curve: it only moves when a trade closes, so it can differ from the
 backtest summary's drawdown, which also reflects open positions.
+The USDT and percent figures are each the worst in their own unit
+and can come from different troughs (a -$100 drop from a $1,000
+peak is a worse percent drawdown than a -$120 drop from a $1,400
+peak, even though the dollar drop is smaller).
 Pass ``--summary`` with a ``--save-summary`` JSON to print both side
 by side. Per-trade ``pnl_usdt`` in the CSV is rounded to cents, so
 the report total can differ from the summary total by a few cents.
@@ -220,6 +224,12 @@ def build_report(trades, starting_balance=None):
     n = len(ordered)
 
     # Realised drawdown: walk the cumulative P&L in exit order.
+    # The USDT and percent maxima are tracked independently: the
+    # percent figure used to be read off the worst dollar trough,
+    # which understates the worst percent drawdown whenever the
+    # biggest dollar drop happens off a higher peak (fixed
+    # 2026-12-11: -$100 from a $1,000 peak is -10%, worse than
+    # -$120 from a $1,400 peak at -8.57%).
     equity = float(starting_balance) if starting_balance else 0.0
     peak = equity
     max_dd_usdt = 0.0
@@ -230,8 +240,10 @@ def build_report(trades, starting_balance=None):
         dd = equity - peak
         if dd < max_dd_usdt:
             max_dd_usdt = round(dd, 2)
-            if starting_balance and peak:
-                max_dd_pct = round(dd / peak * 100.0, 2)
+        if starting_balance and peak:
+            dd_pct = dd / peak * 100.0
+            if max_dd_pct is None or dd_pct < max_dd_pct:
+                max_dd_pct = round(dd_pct, 2)
     if starting_balance and max_dd_pct is None:
         max_dd_pct = 0.0
 

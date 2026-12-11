@@ -40,7 +40,8 @@ from backtest import (STRATEGIES, compare_backtests, load_config,
                       run_multi_symbol_backtest)
 from market import DEFAULT_BASE_URL, get_klines, get_price, klines_to_df
 from report import run as report_run
-from strategy import add_indicators, add_signals, trailing_stop_level
+from strategy import (add_atr, add_indicators, add_signals, atr_exit_levels,
+                      trailing_stop_level)
 from tune import add_tune_arguments
 from tune import run_from_args as tune_run
 
@@ -67,6 +68,15 @@ class TraderState:
             cfg["strategy"].get("trailing_stop_pct", 0.0))
         self.trailing_activation_pct = float(
             cfg["strategy"].get("trailing_activation_pct", 2.0))
+        # ATR exits (see strategy.atr_exit_levels): when enabled,
+        # the fixed stop_loss_pct / take_profit_pct above are
+        # replaced by levels from the ATR frozen at entry.
+        atr_cfg = cfg["strategy"].get("atr", {}) or {}
+        self.atr_enabled = bool(atr_cfg.get("enabled", False))
+        self.atr_period = int(atr_cfg.get("period", 14))
+        self.atr_sl_mult = float(atr_cfg.get("stop_mult", 2.0))
+        self.atr_tp_mult = float(atr_cfg.get("take_profit_mult", 3.0))
+        self.atr_at_entry = None  # ATR frozen at entry; None = fixed exits
         self.peak_price = 0.0  # highest price since entry; trails the stop
         self.max_daily_loss = (
             float(cfg["risk"]["max_daily_loss_pct"]) / 100.0 * self.start_balance
@@ -97,6 +107,38 @@ class TraderState:
                                    self.trailing_pct,
                                    self.trailing_activation_pct)
 
+    def stop_level(self):
+        """Current stop-loss price, or None when flat.
+
+        ATR-based (entry - stop_mult * ATR frozen at entry) when
+        ATR exits are enabled and the entry ATR is usable, else
+        the fixed stop_loss_pct below the entry.
+        """
+        if self.qty <= 0:
+            return None
+        if self.atr_enabled:
+            sl, _ = atr_exit_levels(self.entry_price, self.atr_at_entry,
+                                    self.atr_sl_mult, self.atr_tp_mult)
+            if sl is not None:
+                return sl
+        return self.entry_price * (1 - self.sl_pct)
+
+    def tp_level(self):
+        """Current take-profit price, or None when flat.
+
+        ATR-based (entry + take_profit_mult * ATR frozen at entry)
+        when ATR exits are enabled and the entry ATR is usable,
+        else the fixed take_profit_pct above the entry.
+        """
+        if self.qty <= 0:
+            return None
+        if self.atr_enabled:
+            _, tp = atr_exit_levels(self.entry_price, self.atr_at_entry,
+                                    self.atr_sl_mult, self.atr_tp_mult)
+            if tp is not None:
+                return tp
+        return self.entry_price * (1 + self.tp_pct)
+
     def equity(self, price):
         return self.cash + self.qty * price
 
@@ -125,6 +167,7 @@ def apply_sell_fill(state, filled, price, min_notional, round_qty):
     remaining = round_qty(state.qty - filled)
     if remaining <= 0 or remaining * price < min_notional:
         state.qty, state.entry_price, state.peak_price = 0.0, 0.0, 0.0
+        state.atr_at_entry = None
         state.pending_exit = False
         remaining = 0.0
     else:
@@ -136,12 +179,18 @@ def apply_sell_fill(state, filled, price, min_notional, round_qty):
 # --------------------------------------------------------------------------
 # Paper trading (simulated, no real money)
 # --------------------------------------------------------------------------
-def paper_step(state, symbol, price, signal, log_trade, now, alert=None):
+def paper_step(state, symbol, price, signal, log_trade, now, alert=None,
+               atr=None):
     """One poll for one symbol: exits first, then entries.
 
     The same state machine the single-symbol paper loop always ran —
     fixed stop-loss, then trailing stop, then take-profit, then signal
     exit; BUY on a buy signal unless the max-daily-loss halt is hit.
+    When ATR exits are enabled in the config, the stop-loss /
+    take-profit levels come from ``state.stop_level()`` /
+    ``state.tp_level()`` (ATR frozen at entry) instead of the fixed
+    percents; ``atr`` is the current candle's ATR and is frozen into
+    the state on a BUY (ignored when ATR exits are disabled).
     Returns the action string ("HOLD", "BUY signal", "SELL <reason>").
     ``log_trade`` takes (side, symbol, price, qty, reason).
     ``alert`` takes one alert dict (see alerts.build_alert) and is
@@ -155,12 +204,14 @@ def paper_step(state, symbol, price, signal, log_trade, now, alert=None):
         # take-profit, then signal.
         state.peak_price = max(state.peak_price, price)
         trail = state.trailing_stop()
+        sl_price = state.stop_level()
+        tp_price = state.tp_level()
         exit_reason = None
-        if price <= state.entry_price * (1 - state.sl_pct):
+        if price <= sl_price:
             exit_reason = "stop-loss"
         elif trail is not None and price <= trail:
             exit_reason = "trailing-stop"
-        elif price >= state.entry_price * (1 + state.tp_pct):
+        elif price >= tp_price:
             exit_reason = "take-profit"
         elif signal == "SELL":
             exit_reason = "signal"
@@ -176,6 +227,7 @@ def paper_step(state, symbol, price, signal, log_trade, now, alert=None):
             # column on every SELL row even though the position was
             # already closed (fixed 2026-12-07).
             state.qty, state.entry_price, state.peak_price = 0.0, 0.0, 0.0
+            state.atr_at_entry = None
             log_trade("SELL", symbol, price, sold_qty, exit_reason)
             if alert is not None:
                 alert(build_alert("exit", symbol, mode="paper", side="SELL",
@@ -212,6 +264,10 @@ def paper_step(state, symbol, price, signal, log_trade, now, alert=None):
                 state.qty = buy_qty
                 state.entry_price = price
                 state.peak_price = price
+                # Freeze this poll's ATR for the ATR exits (ignored
+                # when ATR exits are disabled; a missing/NaN ATR
+                # leaves the fixed exits in place for this trade).
+                state.atr_at_entry = atr
                 state.trades += 1
                 log_trade("BUY", symbol, price, buy_qty, "signal")
                 if alert is not None:
@@ -295,9 +351,13 @@ def run_paper(cfg, iterations=None, poll_seconds=None, symbols_arg=None,
                     df = add_indicators(df, strat["ema_fast"],
                                         strat["ema_slow"], strat["rsi_period"])
                     df = add_signals(df, strat["rsi_overbought"])
+                    atr_period = int(
+                        (strat.get("atr", {}) or {}).get("period", 14))
+                    df = add_atr(df, atr_period)
                     closed = df.iloc[:-1]  # last candle is still forming
                     signal = str(closed["signal"].iloc[-1])
                     rsi = float(closed["rsi"].iloc[-1])
+                    atr_value = float(closed["atr"].iloc[-1])
                 except Exception as exc:  # noqa: BLE001 - keep polling
                     print(f"[paper] {symbol} data error: {exc} "
                           f"(retrying in {poll}s)")
@@ -305,7 +365,8 @@ def run_paper(cfg, iterations=None, poll_seconds=None, symbols_arg=None,
 
                 action = paper_step(state, symbol, price, signal,
                                     log_trade, now,
-                                    alert=sink.emit if sink.enabled else None)
+                                    alert=sink.emit if sink.enabled else None,
+                                    atr=atr_value)
                 if action == "HOLD":
                     print(f"[{now}] {symbol} ${price:,.2f} | RSI {rsi:.1f} | "
                           f"signal {signal} | equity "
@@ -433,7 +494,12 @@ def run_live(cfg, alerts_flag=None):
                 df = add_indicators(df, strat["ema_fast"], strat["ema_slow"],
                                     strat["rsi_period"])
                 df = add_signals(df, strat["rsi_overbought"])
-                signal = str(df.iloc[:-1]["signal"].iloc[-1])
+                atr_period = int(
+                    (strat.get("atr", {}) or {}).get("period", 14))
+                df = add_atr(df, atr_period)
+                closed = df.iloc[:-1]  # last candle is still forming
+                signal = str(closed["signal"].iloc[-1])
+                atr_value = float(closed["atr"].iloc[-1])
             except Exception as exc:  # noqa: BLE001 - keep polling on errors
                 print(f"[live] data error: {exc} (retrying)")
                 time.sleep(10)
@@ -443,12 +509,14 @@ def run_live(cfg, alerts_flag=None):
             if state.qty > 0:
                 state.peak_price = max(state.peak_price, price)
                 trail = state.trailing_stop()
+                sl_price = state.stop_level()
+                tp_price = state.tp_level()
                 exit_now, reason = False, ""
-                if price <= state.entry_price * (1 - state.sl_pct):
+                if price <= sl_price:
                     exit_now, reason = True, "stop-loss"
                 elif trail is not None and price <= trail:
                     exit_now, reason = True, "trailing-stop"
-                elif price >= state.entry_price * (1 + state.tp_pct):
+                elif price >= tp_price:
                     exit_now, reason = True, "take-profit"
                 elif signal == "SELL":
                     exit_now, reason = True, "signal"
@@ -501,6 +569,7 @@ def run_live(cfg, alerts_flag=None):
                             state.qty = filled
                             state.entry_price = price
                             state.peak_price = price
+                            state.atr_at_entry = atr_value
                             state.trades += 1
                             if sink.enabled:
                                 sink.emit(build_alert(
@@ -540,6 +609,18 @@ def main():
                              "print a side-by-side comparison.")
     p_back.add_argument("--no-trailing-stop", action="store_true",
                         help="Disable the trailing stop for this run.")
+    p_back.add_argument("--atr", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Enable (--atr) or disable (--no-atr) the "
+                             "ATR-based stop-loss / take-profit for this "
+                             "run (overrides strategy.atr.enabled).")
+    p_back.add_argument("--atr-stop-mult", type=float, default=None,
+                        help="ATR stop multiple for this run, e.g. 2.0 "
+                             "(implies --atr unless --no-atr is given).")
+    p_back.add_argument("--atr-take-profit-mult", type=float, default=None,
+                        help="ATR take-profit multiple for this run, "
+                             "e.g. 3.0 (implies --atr unless --no-atr is "
+                             "given).")
     p_back.add_argument("--alerts", action=argparse.BooleanOptionalAction,
                         default=None,
                         help="Emit trade alerts (JSON lines to stdout + "
@@ -615,6 +696,22 @@ def main():
         if args.no_trailing_stop:
             cfg = copy.deepcopy(cfg)
             cfg["strategy"]["trailing_stop_pct"] = 0.0
+        if (args.atr is not None or args.atr_stop_mult is not None
+                or args.atr_take_profit_mult is not None):
+            # Deep-copy once if the trailing-stop override above did
+            # not already do it, so the loaded config is never mutated.
+            if not args.no_trailing_stop:
+                cfg = copy.deepcopy(cfg)
+            atr_cfg = cfg["strategy"].setdefault("atr", {})
+            if args.atr is not None:
+                atr_cfg["enabled"] = bool(args.atr)
+            elif (args.atr_stop_mult is not None
+                  or args.atr_take_profit_mult is not None):
+                atr_cfg["enabled"] = True
+            if args.atr_stop_mult is not None:
+                atr_cfg["stop_mult"] = args.atr_stop_mult
+            if args.atr_take_profit_mult is not None:
+                atr_cfg["take_profit_mult"] = args.atr_take_profit_mult
         symbols = resolve_symbols(cfg, args.symbols, args.symbol)
         # Backtests only emit alerts with --alerts (their tables stay
         # clean otherwise); the config switch does not turn them on

@@ -14,7 +14,7 @@ Run standalone:
                        [--symbols BTCUSDT,ETHUSDT,SOLUSDT]
                        [--interval 1h] [--limit 1000]
                        [--strategy ema|rsi_macd] [--compare]
-                       [--no-trailing-stop] [--alerts]
+                       [--no-trailing-stop] [--atr] [--alerts]
 
 Or import run_backtest() / compare_backtests() /
 run_multi_symbol_backtest() from bot.py.
@@ -33,6 +33,10 @@ its exits are its sell levels and the close-at-end.)
 --no-trailing-stop disables the trailing stop for that run (same as
 setting strategy.trailing_stop_pct: 0 in config.yaml), so the default
 strategy can be compared with and without it on identical data.
+--atr enables the ATR-based stop-loss / take-profit for that run
+(same as strategy.atr.enabled: true; --atr-stop-mult /
+--atr-take-profit-mult override the multiples) — the fixed percent
+exits are replaced by levels from the ATR frozen at entry.
 """
 
 import argparse
@@ -45,9 +49,9 @@ import pandas as pd
 from alerts import AlertSink, build_alert
 from market import (DEFAULT_BASE_URL, drop_forming_candle, get_klines,
                     klines_to_df)
-from strategy import (add_indicators, add_rsi_macd_indicators,
-                      add_rsi_macd_signals, add_signals, grid_levels,
-                      trailing_stop_level)
+from strategy import (add_atr, add_indicators, add_rsi_macd_indicators,
+                      add_rsi_macd_signals, add_signals, atr_exit_levels,
+                      grid_levels, trailing_stop_level)
 
 STRATEGIES = ("ema", "rsi_macd", "grid")
 
@@ -83,6 +87,13 @@ def _apply_strategy(df, cfg, strategy_name):
     else:
         raise ValueError(f"unknown strategy {strategy_name!r} "
                          f"(expected one of {STRATEGIES})")
+    if strategy_name in ("ema", "rsi_macd"):
+        # ATR exits need the ATR column (and its warm-up) on the
+        # signal strategies; the grid has no ATR exits.
+        atr_cfg = strat.get("atr", {}) or {}
+        if atr_cfg.get("enabled", False):
+            df = add_atr(df, int(atr_cfg.get("period", 14)))
+            warmup = max(warmup, int(atr_cfg.get("period", 14)) + 2)
     return df, warmup
 
 
@@ -296,6 +307,12 @@ def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None,
     # Trailing stop (0 = disabled; absent keys keep the old behaviour).
     trailing_pct = float(strat.get("trailing_stop_pct", 0.0))
     activation_pct = float(strat.get("trailing_activation_pct", 2.0))
+    # ATR exits (absent section keeps the fixed exits below).
+    atr_cfg = strat.get("atr", {}) or {}
+    atr_enabled = bool(atr_cfg.get("enabled", False))
+    atr_period = int(atr_cfg.get("period", 14))
+    atr_sl_mult = float(atr_cfg.get("stop_mult", 2.0))
+    atr_tp_mult = float(atr_cfg.get("take_profit_mult", 3.0))
     max_daily_loss = float(risk["max_daily_loss_pct"]) / 100.0 * start_balance
 
     if df is None:
@@ -331,6 +348,7 @@ def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None,
     qty = 0.0
     entry_price = 0.0
     peak_price = 0.0  # highest high since entry; the trailing stop trails it
+    atr_at_entry = None  # ATR frozen at entry; None = ATR exits unavailable
     entry_time = None
     trades = []
     equity_curve = []
@@ -349,18 +367,32 @@ def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None,
             peak_price = max(peak_price, float(row["high"]))
             trail = trailing_stop_level(entry_price, peak_price,
                                         trailing_pct, activation_pct)
+            # ATR exits replace the fixed percents when enabled and
+            # the entry ATR is usable; otherwise the fixed levels
+            # below apply (also the fallback when the ATR column is
+            # missing or NaN on a short frame). Exit priority is
+            # unchanged: stop-loss, then trailing stop, then
+            # take-profit, then signal.
+            sl_price, tp_price = (None, None)
+            if atr_enabled:
+                sl_price, tp_price = atr_exit_levels(
+                    entry_price, atr_at_entry, atr_sl_mult, atr_tp_mult)
+            if sl_price is None:
+                sl_price = entry_price * (1 - sl_pct)
+            if tp_price is None:
+                tp_price = entry_price * (1 + tp_pct)
             # Stop-loss / trailing-stop / take-profit checked against
             # the candle range; a signal exit uses the close. The
-            # fixed stop is checked first: it is the lowest of the
-            # three levels, so it is the conservative exit when a
-            # candle's range covers more than one of them.
+            # stop is checked first: it is the lowest of the three
+            # levels, so it is the conservative exit when a candle's
+            # range covers more than one of them.
             exit_price, reason = None, None
-            if float(row["low"]) <= entry_price * (1 - sl_pct):
-                exit_price, reason = entry_price * (1 - sl_pct), "stop-loss"
+            if float(row["low"]) <= sl_price:
+                exit_price, reason = sl_price, "stop-loss"
             elif trail is not None and float(row["low"]) <= trail:
                 exit_price, reason = trail, "trailing-stop"
-            elif float(row["high"]) >= entry_price * (1 + tp_pct):
-                exit_price, reason = entry_price * (1 + tp_pct), "take-profit"
+            elif float(row["high"]) >= tp_price:
+                exit_price, reason = tp_price, "take-profit"
             elif row["signal"] == "SELL":
                 exit_price, reason = price, "signal"
             if exit_price is not None:
@@ -380,6 +412,7 @@ def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None,
                                       cash_usdt=cash, timestamp=ts))
                 daily_pnl[day_key(ts)] = daily_pnl.get(day_key(ts), 0.0) + pnl
                 qty, entry_price, peak_price, entry_time = 0.0, 0.0, 0.0, None
+                atr_at_entry = None
         elif row["signal"] == "BUY":
             # Max-daily-loss halt: no new entries for the rest of the
             # day. A skipped entry still records this candle's equity
@@ -400,6 +433,15 @@ def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None,
                 qty = buy_qty
                 entry_price = price
                 peak_price = price
+                # Freeze this candle's ATR for the ATR exits; a
+                # missing/NaN ATR leaves atr_at_entry None and the
+                # fixed exits apply to this trade instead.
+                atr_at_entry = None
+                if atr_enabled and "atr" in df.columns:
+                    try:
+                        atr_at_entry = float(row["atr"])
+                    except (TypeError, ValueError):
+                        atr_at_entry = None
                 entry_time = ts
                 if alert is not None:
                     alert(build_alert("entry", symbol, mode="backtest",
@@ -451,6 +493,10 @@ def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None,
         "period_end": df.index[-1].isoformat(),
         "trailing_stop_pct": trailing_pct,
         "trailing_activation_pct": activation_pct,
+        "atr_enabled": atr_enabled,
+        "atr_period": atr_period,
+        "atr_stop_mult": atr_sl_mult,
+        "atr_take_profit_mult": atr_tp_mult,
         "starting_balance_usdt": start_balance,
         "final_balance_usdt": round(cash, 2),
         "total_return_pct": round((cash / start_balance - 1.0) * 100.0, 2),
@@ -474,6 +520,13 @@ def print_summary(summary):
     act = summary.get("trailing_activation_pct", 0.0)
     print(f"Trailing stop:     "
           f"{'off' if trail <= 0 else f'{trail:.1f}% after +{act:.1f}%'}")
+    if summary.get("atr_enabled"):
+        print(f"ATR stops:       "
+              f"{summary.get('atr_stop_mult'):.1f}x / "
+              f"{summary.get('atr_take_profit_mult'):.1f}x "
+              f"(period {summary.get('atr_period')})")
+    else:
+        print("ATR stops:       off (fixed stop-loss / take-profit)")
     print(f"Starting balance:  ${summary['starting_balance_usdt']:,.2f}")
     print(f"Final balance:     ${summary['final_balance_usdt']:,.2f}")
     print(f"Total return:      {summary['total_return_pct']:+.2f}%")
@@ -524,6 +577,12 @@ def print_comparison(results):
     act = first.get("trailing_activation_pct", 0.0)
     print("Trailing stop: "
           + ("off" if trail <= 0 else f"{trail:.1f}% after +{act:.1f}%"))
+    if first.get("atr_enabled"):
+        print(f"ATR stops: {first.get('atr_stop_mult'):.1f}x / "
+              f"{first.get('atr_take_profit_mult'):.1f}x "
+              f"(period {first.get('atr_period')})")
+    else:
+        print("ATR stops: off (fixed stop-loss / take-profit)")
     print(f"Starting balance: ${first['starting_balance_usdt']:,.2f}")
     rows = [
         ("Candles", lambda s: str(s["candles"])),
@@ -764,6 +823,18 @@ def main():
     parser.add_argument("--no-trailing-stop", action="store_true",
                         help="Disable the trailing stop for this run "
                              "(compare with/without on the same data).")
+    parser.add_argument("--atr", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Enable (--atr) or disable (--no-atr) the "
+                             "ATR-based stop-loss / take-profit for this "
+                             "run (overrides strategy.atr.enabled).")
+    parser.add_argument("--atr-stop-mult", type=float, default=None,
+                        help="ATR stop multiple for this run, e.g. 2.0 "
+                             "(implies --atr unless --no-atr is given).")
+    parser.add_argument("--atr-take-profit-mult", type=float, default=None,
+                        help="ATR take-profit multiple for this run, "
+                             "e.g. 3.0 (implies --atr unless --no-atr is "
+                             "given).")
     parser.add_argument("--alerts", action=argparse.BooleanOptionalAction,
                         default=None,
                         help="Emit trade alerts (JSON lines to stdout + "
@@ -781,6 +852,22 @@ def main():
     if args.no_trailing_stop:
         cfg = copy.deepcopy(cfg)
         cfg["strategy"]["trailing_stop_pct"] = 0.0
+    if (args.atr is not None or args.atr_stop_mult is not None
+            or args.atr_take_profit_mult is not None):
+        # Deep-copy once if the trailing-stop override above did
+        # not already do it, so the loaded config is never mutated.
+        if not args.no_trailing_stop:
+            cfg = copy.deepcopy(cfg)
+        atr_cfg = cfg["strategy"].setdefault("atr", {})
+        if args.atr is not None:
+            atr_cfg["enabled"] = bool(args.atr)
+        elif (args.atr_stop_mult is not None
+              or args.atr_take_profit_mult is not None):
+            atr_cfg["enabled"] = True
+        if args.atr_stop_mult is not None:
+            atr_cfg["stop_mult"] = args.atr_stop_mult
+        if args.atr_take_profit_mult is not None:
+            atr_cfg["take_profit_mult"] = args.atr_take_profit_mult
     symbols = resolve_symbols(cfg, args.symbols, args.symbol)
     # Backtests only emit alerts with --alerts (their tables stay clean
     # otherwise); the config switch does not turn them on here.

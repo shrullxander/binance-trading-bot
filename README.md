@@ -50,6 +50,14 @@ max-daily-loss halt. Run all three on the same data with
 - **Risk controls**: stop-loss, take-profit, trailing stop-loss,
   max position size per trade, max daily loss halt, 0.1% taker fee
   accounted for in every simulation
+- **ATR-based stop-loss / take-profit** (`strategy.atr`, off by
+  default): when enabled, the fixed stop/take-profit percents are
+  replaced by levels from the Average True Range frozen at entry —
+  stop at `entry − stop_mult × ATR`, take-profit at
+  `entry + take_profit_mult × ATR` — so exits widen in volatile
+  markets and tighten in calm ones; `--atr` / `--no-atr` (plus
+  `--atr-stop-mult` / `--atr-take-profit-mult`) override it for
+  one backtest run
 - **Live mode is triple-gated and OFF by default** — it cannot place a
   real order by accident (see [Live trading](#live-trading))
 - **Testnet-first**: live mode defaults to the Binance Spot Testnet,
@@ -348,6 +356,51 @@ the full suite is 183 checks. The fix touches only the
 empty-list guard, so the backtest numbers above are identical
 before and after it.)
 
+### ATR-based stop-loss / take-profit (2026-12-11)
+
+`python bot.py backtest --atr` vs the same run without it — both
+on the SAME fetched klines (real 1h klines, 30 Oct 12:00 → 11 Dec
+02:00 UTC, 999 candles per symbol, $1,000 per symbol, 0.1% taker
+fee, 10% position size, trailing stop 1% after +2%). ATR exits:
+stop 2.0× ATR, take-profit 3.0× ATR, period 14. The grid has no
+ATR exits, so its row is identical in both runs (shown once).
+
+| Metric | EMA fixed | EMA ATR 2/3× | RSI + MACD fixed | RSI + MACD ATR | Grid |
+|---|---:|---:|---:|---:|---:|
+| **TOTAL — final balance** | **$2,984.89 (−0.50%)** | **$2,988.98 (−0.37%)** | **$2,929.10 (−2.36%)** | **$2,936.40 (−2.12%)** | **$2,487.53 (−17.08%)** |
+| TOTAL — buy & hold | −38.35% (mean) | −38.35% (mean) | −38.52% (mean) | −38.52% (mean) | −38.35% (mean) |
+| TOTAL — trades | 29 (11 / 18) | 29 (12 / 17) | 107 (31 / 76) | 107 (36 / 71) | 60 (45 / 15) |
+| TOTAL — win rate / max DD | 37.9% / −1.30% | 41.4% / −1.27% | 29.0% / −3.49% | 33.6% / −3.20% | 75.0% / −21.95% |
+| BTCUSDT | −0.86% (11 tr) | −0.83% (11 tr) | −1.82% (32 tr) | −1.79% (32 tr) | −17.83% (19 tr) |
+| ETHUSDT | −0.54% (9 tr) | −0.14% (9 tr) | −2.86% (33 tr) | −2.35% (33 tr) | −15.94% (14 tr) |
+| SOLUSDT | −0.11% (9 tr) | −0.13% (9 tr) | −2.40% (42 tr) | −2.22% (42 tr) | −17.48% (27 tr) |
+
+**Read this plainly: the ATR exits help a little and change
+nothing fundamental.** EMA improves from −0.50% to −0.37% and
+RSI + MACD from −2.36% to −2.12% — same trade counts, one extra
+win per variant, slightly better win rates and drawdowns. The
+improvement is 0.13–0.24 points on a single 42-day window, which
+is noise-sized: the same window a day earlier gave EMA −0.47%
+with the fixed exits, so the day-to-day wobble is as big as the
+ATR effect. Both variants still lose on every symbol, and the
+grid still bleeds the most. The ATR multiples (2.0× / 3.0×) are
+the textbook defaults, not tuned values — sweeping them is a
+later step, and any tuned set would need a second window before
+it earns a place in `config.yaml`. Defaults are **unchanged**
+(ATR stays off) until then. Nothing here justifies live trading.
+
+(Also in this update: a fix in `report.py` — `build_report`
+used to read the max-drawdown *percent* off the worst *dollar*
+trough, which understated it whenever the biggest dollar drop
+happened off a higher peak (e.g. −$100 from a $1,000 peak is
+−10%, worse than −$120 from a $1,400 peak at −8.57%, but the
+report printed −8.57%). The USDT and percent figures are now
+each the worst in their own unit. Covered by a new check in
+`test_report.py`; the ATR feature itself is covered by the new
+`test_atr.py` — 28 checks, hand-computed ATR values plus a
+synthetic frame where the ATR stop fires and the fixed stop
+does not. The full suite is 240 checks, all passing.)
+
 ### Parameter tuning
 
 ```bash
@@ -630,6 +683,10 @@ IP whitelist if your IP is static. The bot never prints or logs your keys.
 | `strategy.take_profit_pct` | `4.0` | Exit at +4% from entry |
 | `strategy.trailing_stop_pct` | `1.0` | Trailing stop distance below the peak since entry; `0` disables it |
 | `strategy.trailing_activation_pct` | `2.0` | Trailing stop arms only after the price rises this far above entry |
+| `strategy.atr.enabled` | `false` | When `true`, the fixed `stop_loss_pct` / `take_profit_pct` are replaced by ATR-based levels (see below); `false` keeps the fixed exits |
+| `strategy.atr.period` | `14` | ATR period (candles) |
+| `strategy.atr.stop_mult` | `2.0` | Stop-loss sits this many ATRs below the entry |
+| `strategy.atr.take_profit_mult` | `3.0` | Take-profit sits this many ATRs above the entry |
 | `risk.position_size_pct` | `10.0` | % of balance used per trade |
 | `risk.max_daily_loss_pct` | `2.0` | Halt new trades for the day past this loss |
 | `risk.fee_pct` | `0.1` | Taker fee applied in simulations |
@@ -693,6 +750,21 @@ Both signal variants share the same risk controls:
   paper/live mode the same order is checked against the live price.
   Set `trailing_stop_pct: 0` (or run with `--no-trailing-stop`) to
   disable it.
+- **ATR-based stop-loss / take-profit** (2026-12-11, off by
+  default): with `strategy.atr.enabled: true` (or `bot.py backtest
+  --atr` / `backtest.py --atr`), the fixed stop-loss / take-profit
+  percents are replaced by levels from the Average True Range
+  frozen at entry — stop at `entry − stop_mult × ATR` (default
+  2.0×), take-profit at `entry + take_profit_mult × ATR` (default
+  3.0×), ATR period 14. The exits widen in volatile markets and
+  tighten in calm ones instead of one fixed percent for every
+  regime. The trailing stop still applies on top, and the exit
+  priority stays stop-loss → trailing stop → take-profit → signal.
+  When the ATR at entry is missing or not positive (e.g. too few
+  candles), that trade falls back to the fixed exits. The grid
+  strategy has no ATR exits — its only exits are its sell levels.
+  `--atr-stop-mult` / `--atr-take-profit-mult` override the
+  multiples for one run (and imply `--atr`).
 - **Daily loss halt**: if realised losses in one UTC day reach
   `max_daily_loss_pct` of the starting balance, no new trades open until
   the next day.
@@ -856,6 +928,7 @@ list is identical to the pre-fix run — it only corrects the curve.)
 | `test_grid.py` | Offline tests for the grid strategy (no keys/network) |
 | `tune.py` | Parameter tuning: grid-sweep EMA / RSI + MACD parameters over the same klines and rank the combinations (`bot.py tune` / `tune.py`) |
 | `test_tune.py` | Offline tests for parameter tuning + the empty-symbol-list fix (no keys/network) |
+| `test_atr.py` | Offline tests for the ATR-based stop-loss / take-profit (no keys/network) |
 | `strategy.py` | EMA + RSI and RSI + MACD indicators and signals |
 | `market.py` | Public Binance market-data helpers |
 | `config.yaml` | All strategy, risk and account settings |

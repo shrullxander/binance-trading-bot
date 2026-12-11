@@ -205,6 +205,33 @@ def test_build_report_empty():
           and rep["max_drawdown_usdt"] == 0.0)
 
 
+def test_build_report_max_drawdown_pct():
+    # Start 1000, lose 100 (-10%), win 500, lose 120 (-8.57% from
+    # the 1400 peak): the worst USDT drop is -120 but the worst
+    # percent drawdown is -10.00 (the first trade). The percent
+    # used to be read off the worst dollar trough (-8.57%), which
+    # understated it (fixed 2026-12-11).
+    trades = [
+        {"entry_time": "2026-01-01T00:00", "exit_time": "2026-01-01T01:00",
+         "entry_price": 100, "exit_price": 90, "qty": 1,
+         "pnl_usdt": -100.0, "reason": "stop-loss", "symbol": "BTCUSDT"},
+        {"entry_time": "2026-01-02T00:00", "exit_time": "2026-01-02T01:00",
+         "entry_price": 100, "exit_price": 150, "qty": 1,
+         "pnl_usdt": 500.0, "reason": "take-profit", "symbol": "BTCUSDT"},
+        {"entry_time": "2026-01-03T00:00", "exit_time": "2026-01-03T01:00",
+         "entry_price": 100, "exit_price": 88, "qty": 1,
+         "pnl_usdt": -120.0, "reason": "stop-loss", "symbol": "BTCUSDT"},
+    ]
+    rep = build_report(trades, starting_balance=1000.0)
+    check("report dd: worst USDT drawdown is -120",
+          rep["max_drawdown_usdt"] == -120.0,
+          f"got {rep['max_drawdown_usdt']}")
+    check("report dd: worst percent drawdown is -10.00, not the "
+          "percent of the worst USDT trough (-8.57)",
+          rep["max_drawdown_pct"] == -10.0,
+          f"got {rep['max_drawdown_pct']}")
+
+
 def test_run_cli():
     path = _write(BACKTEST_CSV)
     try:
@@ -297,10 +324,11 @@ if __name__ == "__main__":
     test_paper_zero_qty_buy_skipped()
     test_build_report()
     test_build_report_empty()
+    test_build_report_max_drawdown_pct()
     test_run_cli()
     test_cross_check_with_summary()
     test_cross_check_missing_summary_keys()
-    total = 45
+    total = 47
     print(f"\n{total - failures}/{total} checks passed"
           if failures == 0 else
           f"\n{total - failures}/{total} passed, {failures} FAILED")

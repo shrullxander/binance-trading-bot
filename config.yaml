@@ -45,6 +45,25 @@ strategy:
   trailing_stop_pct: 1.0
   trailing_activation_pct: 2.0
 
+  # ATR-based dynamic stop-loss / take-profit (2026-12-11): when
+  # enabled, the fixed stop_loss_pct / take_profit_pct above are
+  # REPLACED by levels from the Average True Range frozen at entry
+  # — stop at entry - stop_mult * ATR, take-profit at entry +
+  # take_profit_mult * ATR (see strategy.atr_exit_levels). The
+  # exits widen in volatile markets and tighten in calm ones
+  # instead of one fixed percent for every regime. The trailing
+  # stop still applies on top, and the exit priority stays
+  # stop-loss -> trailing stop -> take-profit -> signal.
+  # Disabled by default: the historical baseline numbers in the
+  # README were measured with the fixed exits, and a run with
+  # --atr (or enabled: true here) is directly comparable against
+  # them on the same klines.
+  atr:
+    enabled: false
+    period: 14
+    stop_mult: 2.0
+    take_profit_mult: 3.0
+
   # RSI + MACD variant (python backtest.py --strategy rsi_macd /
   # --compare). Same stop-loss / take-profit / sizing / fees as the
   # EMA variant — only the signal logic differs.
