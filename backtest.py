@@ -14,7 +14,8 @@ Run standalone:
                        [--symbols BTCUSDT,ETHUSDT,SOLUSDT]
                        [--interval 1h] [--limit 1000]
                        [--strategy ema|rsi_macd] [--compare]
-                       [--no-trailing-stop] [--atr] [--alerts]
+                       [--no-trailing-stop] [--atr] [--dynamic-sizing]
+                       [--alerts]
 
 Or import run_backtest() / compare_backtests() /
 run_multi_symbol_backtest() from bot.py.
@@ -37,6 +38,11 @@ strategy can be compared with and without it on identical data.
 (same as strategy.atr.enabled: true; --atr-stop-mult /
 --atr-take-profit-mult override the multiples) — the fixed percent
 exits are replaced by levels from the ATR frozen at entry.
+--dynamic-sizing enables risk-based position sizing for that run
+(same as risk.dynamic_sizing.enabled: true; --sizing-risk-pct /
+--sizing-min-pct / --sizing-max-pct override the parameters) —
+the fixed position_size_pct is replaced by target risk % of equity
+divided by the ATR stop distance, clamped to a min/max fraction.
 """
 
 import argparse
@@ -51,7 +57,8 @@ from market import (DEFAULT_BASE_URL, drop_forming_candle, get_klines,
                     klines_to_df)
 from strategy import (add_atr, add_indicators, add_rsi_macd_indicators,
                       add_rsi_macd_signals, add_signals, atr_exit_levels,
-                      grid_levels, trailing_stop_level)
+                      grid_levels, risk_based_position_fraction,
+                      trailing_stop_level)
 
 STRATEGIES = ("ema", "rsi_macd", "grid")
 
@@ -88,10 +95,14 @@ def _apply_strategy(df, cfg, strategy_name):
         raise ValueError(f"unknown strategy {strategy_name!r} "
                          f"(expected one of {STRATEGIES})")
     if strategy_name in ("ema", "rsi_macd"):
-        # ATR exits need the ATR column (and its warm-up) on the
-        # signal strategies; the grid has no ATR exits.
+        # ATR exits and dynamic sizing both need the ATR column
+        # (and its warm-up) on the signal strategies; the grid has
+        # neither (its levels deploy a fixed capital per grid).
         atr_cfg = strat.get("atr", {}) or {}
-        if atr_cfg.get("enabled", False):
+        sizing_cfg = (cfg.get("risk", {}) or {}).get(
+            "dynamic_sizing", {}) or {}
+        if atr_cfg.get("enabled", False) or sizing_cfg.get(
+                "enabled", False):
             df = add_atr(df, int(atr_cfg.get("period", 14)))
             warmup = max(warmup, int(atr_cfg.get("period", 14)) + 2)
     return df, warmup
@@ -267,6 +278,12 @@ def run_grid_backtest(cfg, symbol, interval, df, alert=None):
         "grid_spacing_pct": spacing_pct,
         "grid_capital_per_grid_pct": capital_pct,
         "grid_anchor_price": round(anchor, 2),
+        # The grid sizes by capital_per_grid_pct, never dynamically;
+        # the keys keep print_summary uniform across strategies.
+        "dynamic_sizing_enabled": False,
+        "sizing_risk_pct": 0.0,
+        "sizing_min_position_pct": 0.0,
+        "sizing_max_position_pct": 0.0,
         "starting_balance_usdt": start_balance,
         "final_balance_usdt": round(cash, 2),
         "total_return_pct": round((cash / start_balance - 1.0) * 100.0, 2),
@@ -313,6 +330,14 @@ def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None,
     atr_period = int(atr_cfg.get("period", 14))
     atr_sl_mult = float(atr_cfg.get("stop_mult", 2.0))
     atr_tp_mult = float(atr_cfg.get("take_profit_mult", 3.0))
+    # Dynamic sizing (absent section keeps the fixed pos_pct below).
+    # The stop distance is the ATR stop's (atr stop_mult x ATR), so
+    # the sizing needs the ATR column _apply_strategy added.
+    sizing_cfg = risk.get("dynamic_sizing", {}) or {}
+    sizing_enabled = bool(sizing_cfg.get("enabled", False))
+    sizing_risk_pct = float(sizing_cfg.get("risk_pct", 0.2))
+    sizing_min_pct = float(sizing_cfg.get("min_position_pct", 2.0))
+    sizing_max_pct = float(sizing_cfg.get("max_position_pct", 25.0))
     max_daily_loss = float(risk["max_daily_loss_pct"]) / 100.0 * start_balance
 
     if df is None:
@@ -421,6 +446,19 @@ def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None,
             # candle early relative to its timestamp.
             halted = daily_pnl.get(day_key(ts), 0.0) <= -max_daily_loss
             spend = cash * pos_pct
+            if sizing_enabled and "atr" in df.columns:
+                # Risk-based fraction from this candle's ATR; a
+                # missing/NaN ATR (or bad parameters) returns None
+                # and the fixed position size above applies instead.
+                try:
+                    atr_now = float(row["atr"])
+                except (TypeError, ValueError):
+                    atr_now = None
+                fraction = risk_based_position_fraction(
+                    price, atr_now, sizing_risk_pct, atr_sl_mult,
+                    sizing_min_pct, sizing_max_pct)
+                if fraction is not None:
+                    spend = cash * fraction
             if halted:
                 if alert is not None:
                     alert(build_alert("halt", symbol, mode="backtest",
@@ -497,6 +535,10 @@ def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None,
         "atr_period": atr_period,
         "atr_stop_mult": atr_sl_mult,
         "atr_take_profit_mult": atr_tp_mult,
+        "dynamic_sizing_enabled": sizing_enabled,
+        "sizing_risk_pct": sizing_risk_pct,
+        "sizing_min_position_pct": sizing_min_pct,
+        "sizing_max_position_pct": sizing_max_pct,
         "starting_balance_usdt": start_balance,
         "final_balance_usdt": round(cash, 2),
         "total_return_pct": round((cash / start_balance - 1.0) * 100.0, 2),
@@ -509,6 +551,15 @@ def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None,
         "total_pnl_usdt": round(cash - start_balance, 2),
     }
     return summary, pd.DataFrame(trades)
+
+
+def _sizing_line(summary):
+    if summary.get("dynamic_sizing_enabled"):
+        return (f"risk {summary.get('sizing_risk_pct'):g}% of equity / "
+                f"ATR stop distance, clamped "
+                f"{summary.get('sizing_min_position_pct'):g}-"
+                f"{summary.get('sizing_max_position_pct'):g}%")
+    return "off (fixed position_size_pct)"
 
 
 def print_summary(summary):
@@ -527,6 +578,7 @@ def print_summary(summary):
               f"(period {summary.get('atr_period')})")
     else:
         print("ATR stops:       off (fixed stop-loss / take-profit)")
+    print(f"Dynamic sizing:  {_sizing_line(summary)}")
     print(f"Starting balance:  ${summary['starting_balance_usdt']:,.2f}")
     print(f"Final balance:     ${summary['final_balance_usdt']:,.2f}")
     print(f"Total return:      {summary['total_return_pct']:+.2f}%")
@@ -583,6 +635,7 @@ def print_comparison(results):
               f"(period {first.get('atr_period')})")
     else:
         print("ATR stops: off (fixed stop-loss / take-profit)")
+    print(f"Dynamic sizing: {_sizing_line(first)}")
     print(f"Starting balance: ${first['starting_balance_usdt']:,.2f}")
     rows = [
         ("Candles", lambda s: str(s["candles"])),
@@ -802,6 +855,59 @@ def _suffixed_symbol(path, symbol, strategy_name=None):
     return f"{base}{suffix}.{ext}" if base else f"{path}{suffix}"
 
 
+def apply_dynamic_sizing_overrides(cfg, enabled=None, risk_pct=None,
+                                   min_position_pct=None,
+                                   max_position_pct=None):
+    """Apply --dynamic-sizing CLI overrides; return the config to use.
+
+    Any sizing parameter flag implies enabling (unless an explicit
+    --no-dynamic-sizing was given), mirroring the --atr flags. The
+    input config is never mutated: overrides land on a deep copy.
+    Shared by backtest.py and bot.py backtest.
+    """
+    if (enabled is None and risk_pct is None
+            and min_position_pct is None and max_position_pct is None):
+        return cfg
+    cfg = copy.deepcopy(cfg)
+    sizing_cfg = cfg.setdefault("risk", {}).setdefault(
+        "dynamic_sizing", {})
+    if enabled is not None:
+        sizing_cfg["enabled"] = bool(enabled)
+    else:
+        sizing_cfg["enabled"] = True
+    if risk_pct is not None:
+        sizing_cfg["risk_pct"] = risk_pct
+    if min_position_pct is not None:
+        sizing_cfg["min_position_pct"] = min_position_pct
+    if max_position_pct is not None:
+        sizing_cfg["max_position_pct"] = max_position_pct
+    return cfg
+
+
+def add_dynamic_sizing_arguments(parser):
+    """Shared --dynamic-sizing flags for backtest.py / bot.py."""
+    parser.add_argument("--dynamic-sizing",
+                        action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Enable (--dynamic-sizing) or disable "
+                             "(--no-dynamic-sizing) risk-based "
+                             "position sizing for this run (overrides "
+                             "risk.dynamic_sizing.enabled).")
+    parser.add_argument("--sizing-risk-pct", type=float, default=None,
+                        help="Target risk per trade, %% of equity, "
+                             "e.g. 0.2 (implies --dynamic-sizing "
+                             "unless --no-dynamic-sizing is given).")
+    parser.add_argument("--sizing-min-pct", type=float, default=None,
+                        help="Minimum position, %% of equity, e.g. 2.0 "
+                             "(implies --dynamic-sizing unless "
+                             "--no-dynamic-sizing is given).")
+    parser.add_argument("--sizing-max-pct", type=float, default=None,
+                        help="Maximum position, %% of equity, e.g. 25.0 "
+                             "(implies --dynamic-sizing unless "
+                             "--no-dynamic-sizing is given).")
+    return parser
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Backtest the EMA+RSI, RSI+MACD and grid strategies.")
@@ -835,6 +941,7 @@ def main():
                         help="ATR take-profit multiple for this run, "
                              "e.g. 3.0 (implies --atr unless --no-atr is "
                              "given).")
+    add_dynamic_sizing_arguments(parser)
     parser.add_argument("--alerts", action=argparse.BooleanOptionalAction,
                         default=None,
                         help="Emit trade alerts (JSON lines to stdout + "
@@ -868,6 +975,11 @@ def main():
             atr_cfg["stop_mult"] = args.atr_stop_mult
         if args.atr_take_profit_mult is not None:
             atr_cfg["take_profit_mult"] = args.atr_take_profit_mult
+    cfg = apply_dynamic_sizing_overrides(
+        cfg, enabled=args.dynamic_sizing,
+        risk_pct=args.sizing_risk_pct,
+        min_position_pct=args.sizing_min_pct,
+        max_position_pct=args.sizing_max_pct)
     symbols = resolve_symbols(cfg, args.symbols, args.symbol)
     # Backtests only emit alerts with --alerts (their tables stay clean
     # otherwise); the config switch does not turn them on here.

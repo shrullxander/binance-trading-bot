@@ -35,6 +35,14 @@ Average True Range frozen at entry — stop at
 markets and tighten in calm ones instead of using one fixed percent
 for every regime. The trailing stop still applies on top, and the
 exit priority stays stop-loss → trailing stop → take-profit → signal.
+
+Dynamic position sizing (see ``risk_based_position_fraction``): when
+``risk.dynamic_sizing`` is enabled, the fixed ``position_size_pct``
+is replaced by a risk-based fraction — target risk (% of equity) /
+stop distance (``stop_mult`` × ATR as a fraction of price), clamped
+to a min/max position percent — so a volatile market gets a smaller
+position and a calm one a larger position for the same dollar risk
+if the stop is hit.
 """
 
 import math
@@ -77,23 +85,86 @@ def atr_exit_levels(entry_price, atr, stop_mult, take_profit_mult):
     Returns (stop_price, take_profit_price): the stop sits
     ``stop_mult`` ATRs below the entry and the take-profit
     ``take_profit_mult`` ATRs above it. Returns (None, None) when
-    the ATR is missing / not positive or either multiple is not
-    positive — the caller then falls back to the fixed percent
-    exits instead of trading on a meaningless level.
+    the ATR is missing / not positive, either multiple is not
+    positive, or the stop would sit at or below zero — the caller
+    then falls back to the fixed percent exits instead of trading
+    on a meaningless level. That last case is real: with an ATR
+    over half the entry price (a violent low-priced coin, or a big
+    stop multiple), ``entry - 2 * ATR`` goes negative, and a
+    negative stop-loss can never trigger — the position would ride
+    with no stop protection at all while the fixed exits would
+    have protected it (fixed 2026-12-12).
     """
     if atr is None or stop_mult is None or take_profit_mult is None:
         return None, None
     try:
+        entry_price = float(entry_price)
         atr = float(atr)
         stop_mult = float(stop_mult)
         take_profit_mult = float(take_profit_mult)
     except (TypeError, ValueError):
         return None, None
-    if (math.isnan(atr) or atr <= 0 or stop_mult <= 0
+    if (not math.isfinite(entry_price) or entry_price <= 0
+            or not math.isfinite(atr) or atr <= 0
+            or not math.isfinite(stop_mult) or stop_mult <= 0
+            or not math.isfinite(take_profit_mult)
             or take_profit_mult <= 0):
         return None, None
-    return (entry_price - stop_mult * atr,
-            entry_price + take_profit_mult * atr)
+    stop_price = entry_price - stop_mult * atr
+    if stop_price <= 0:
+        return None, None
+    return (stop_price, entry_price + take_profit_mult * atr)
+
+
+def risk_based_position_fraction(price, atr, risk_pct, stop_mult,
+                                 min_position_pct, max_position_pct):
+    """Position fraction of equity for a fixed dollar risk per trade.
+
+    The stop sits ``stop_mult`` ATRs below the entry (the same
+    distance the ATR stop-loss uses), i.e. a fraction
+    ``stop_mult * atr / price`` of the position value. Sizing so
+    that hitting that stop loses ``risk_pct`` of equity gives
+
+        fraction = (risk_pct / 100) / (stop_mult * atr / price)
+
+    clamped to [``min_position_pct``, ``max_position_pct``] percent
+    of equity (and never above 100% — this is long-only spot, no
+    leverage). Volatile market (big ATR) → smaller position; calm
+    market → larger position, same dollar risk either way. Note
+    the clamp bounds the risk too: at the max clamp in a very calm
+    market the realised risk is below target, at the min clamp in
+    a very volatile market it is above target.
+
+    Returns None when any input is missing / not finite / not
+    positive (or the clamps are inverted) — the caller then falls
+    back to the fixed ``position_size_pct`` instead of sizing on a
+    meaningless volatility reading.
+    """
+    if None in (price, atr, risk_pct, stop_mult,
+                min_position_pct, max_position_pct):
+        return None
+    try:
+        price = float(price)
+        atr = float(atr)
+        risk_pct = float(risk_pct)
+        stop_mult = float(stop_mult)
+        min_position_pct = float(min_position_pct)
+        max_position_pct = float(max_position_pct)
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in
+               (price, atr, risk_pct, stop_mult,
+                min_position_pct, max_position_pct)):
+        return None
+    if (price <= 0 or atr <= 0 or risk_pct <= 0 or stop_mult <= 0
+            or min_position_pct < 0 or max_position_pct <= 0
+            or min_position_pct > max_position_pct):
+        return None
+    stop_distance_frac = stop_mult * atr / price
+    fraction = (risk_pct / 100.0) / stop_distance_frac
+    fraction = max(min_position_pct / 100.0,
+                   min(max_position_pct / 100.0, fraction))
+    return min(fraction, 1.0)
 
 
 def compute_rsi(close, period=14):

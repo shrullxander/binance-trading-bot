@@ -34,14 +34,15 @@ import time
 from datetime import datetime, timezone
 
 from alerts import AlertSink, build_alert, resolve_alerts
-from backtest import (STRATEGIES, compare_backtests, load_config,
-                      print_comparison, print_multi_symbol, print_summary,
-                      resolve_symbols, run_backtest,
+from backtest import (STRATEGIES, add_dynamic_sizing_arguments,
+                      apply_dynamic_sizing_overrides, compare_backtests,
+                      load_config, print_comparison, print_multi_symbol,
+                      print_summary, resolve_symbols, run_backtest,
                       run_multi_symbol_backtest)
 from market import DEFAULT_BASE_URL, get_klines, get_price, klines_to_df
 from report import run as report_run
 from strategy import (add_atr, add_indicators, add_signals, atr_exit_levels,
-                      trailing_stop_level)
+                      risk_based_position_fraction, trailing_stop_level)
 from tune import add_tune_arguments
 from tune import run_from_args as tune_run
 
@@ -77,6 +78,18 @@ class TraderState:
         self.atr_sl_mult = float(atr_cfg.get("stop_mult", 2.0))
         self.atr_tp_mult = float(atr_cfg.get("take_profit_mult", 3.0))
         self.atr_at_entry = None  # ATR frozen at entry; None = fixed exits
+        # Dynamic sizing (see strategy.risk_based_position_fraction):
+        # when enabled, position_size_pct is replaced by target risk
+        # % of equity / ATR stop distance, clamped to a min/max
+        # fraction. The stop distance reuses the ATR stop multiple
+        # above, whether or not the ATR exits themselves are on.
+        sizing_cfg = cfg["risk"].get("dynamic_sizing", {}) or {}
+        self.sizing_enabled = bool(sizing_cfg.get("enabled", False))
+        self.sizing_risk_pct = float(sizing_cfg.get("risk_pct", 0.2))
+        self.sizing_min_pct = float(
+            sizing_cfg.get("min_position_pct", 2.0))
+        self.sizing_max_pct = float(
+            sizing_cfg.get("max_position_pct", 25.0))
         self.peak_price = 0.0  # highest price since entry; trails the stop
         self.max_daily_loss = (
             float(cfg["risk"]["max_daily_loss_pct"]) / 100.0 * self.start_balance
@@ -142,6 +155,23 @@ class TraderState:
     def equity(self, price):
         return self.cash + self.qty * price
 
+    def position_spend(self, base, price, atr=None):
+        """USDT to spend on a new position from ``base`` available.
+
+        Fixed ``position_size_pct`` of base by default. With dynamic
+        sizing enabled, the risk-based fraction from the current
+        ATR instead — falling back to the fixed percent when the
+        ATR is missing/unusable, so a data gap never sizes a trade
+        on a meaningless volatility reading.
+        """
+        if self.sizing_enabled:
+            fraction = risk_based_position_fraction(
+                price, atr, self.sizing_risk_pct, self.atr_sl_mult,
+                self.sizing_min_pct, self.sizing_max_pct)
+            if fraction is not None:
+                return base * fraction
+        return base * self.pos_pct
+
 
 def apply_sell_fill(state, filled, price, min_notional, round_qty):
     """Apply a SELL fill to the live position; return (remaining, pnl).
@@ -189,8 +219,9 @@ def paper_step(state, symbol, price, signal, log_trade, now, alert=None,
     When ATR exits are enabled in the config, the stop-loss /
     take-profit levels come from ``state.stop_level()`` /
     ``state.tp_level()`` (ATR frozen at entry) instead of the fixed
-    percents; ``atr`` is the current candle's ATR and is frozen into
-    the state on a BUY (ignored when ATR exits are disabled).
+    percents; ``atr`` is the current candle's ATR, frozen into the
+    state on a BUY for the ATR exits and used at entry for dynamic
+    sizing when either feature is enabled.
     Returns the action string ("HOLD", "BUY signal", "SELL <reason>").
     ``log_trade`` takes (side, symbol, price, qty, reason).
     ``alert`` takes one alert dict (see alerts.build_alert) and is
@@ -247,7 +278,7 @@ def paper_step(state, symbol, price, signal, log_trade, now, alert=None,
                                   price=price, reason="max-daily-loss",
                                   cash_usdt=state.cash))
         else:
-            spend = state.cash * state.pos_pct
+            spend = state.position_spend(state.cash, price, atr)
             # No cash, no trade: with an exhausted balance (e.g. a
             # 100% position size spent everything on the last buy)
             # the buy below used to open a zero-quantity "position",
@@ -556,7 +587,8 @@ def run_live(cfg, alerts_flag=None):
                     # Refresh real USDT balance before sizing the order.
                     balance = client.get_asset_balance(asset="USDT")
                     free_usdt = float(balance["free"])
-                    spend = min(state.cash, free_usdt) * state.pos_pct
+                    spend = state.position_spend(
+                        min(state.cash, free_usdt), price, atr_value)
                     if spend < min_notional:
                         print(f"[{now}] BUY skipped: ${spend:.2f} below "
                               f"min notional ${min_notional:.2f}.")
@@ -621,6 +653,7 @@ def main():
                         help="ATR take-profit multiple for this run, "
                              "e.g. 3.0 (implies --atr unless --no-atr is "
                              "given).")
+    add_dynamic_sizing_arguments(p_back)
     p_back.add_argument("--alerts", action=argparse.BooleanOptionalAction,
                         default=None,
                         help="Emit trade alerts (JSON lines to stdout + "
@@ -712,6 +745,11 @@ def main():
                 atr_cfg["stop_mult"] = args.atr_stop_mult
             if args.atr_take_profit_mult is not None:
                 atr_cfg["take_profit_mult"] = args.atr_take_profit_mult
+        cfg = apply_dynamic_sizing_overrides(
+            cfg, enabled=args.dynamic_sizing,
+            risk_pct=args.sizing_risk_pct,
+            min_position_pct=args.sizing_min_pct,
+            max_position_pct=args.sizing_max_pct)
         symbols = resolve_symbols(cfg, args.symbols, args.symbol)
         # Backtests only emit alerts with --alerts (their tables stay
         # clean otherwise); the config switch does not turn them on

@@ -58,6 +58,16 @@ max-daily-loss halt. Run all three on the same data with
   markets and tighten in calm ones; `--atr` / `--no-atr` (plus
   `--atr-stop-mult` / `--atr-take-profit-mult`) override it for
   one backtest run
+- **Dynamic position sizing by volatility** (`risk.dynamic_sizing`,
+  off by default): when enabled, the fixed `position_size_pct` is
+  replaced by a risk-based fraction — target risk % of equity
+  divided by the ATR stop distance (`strategy.atr.stop_mult` × ATR
+  as a fraction of price), clamped to a min/max position percent —
+  so volatile markets get smaller positions and calm ones larger
+  positions for the same dollar risk if the stop is hit;
+  `--dynamic-sizing` / `--no-dynamic-sizing` (plus
+  `--sizing-risk-pct` / `--sizing-min-pct` / `--sizing-max-pct`)
+  override it for one backtest run
 - **Live mode is triple-gated and OFF by default** — it cannot place a
   real order by accident (see [Live trading](#live-trading))
 - **Testnet-first**: live mode defaults to the Binance Spot Testnet,
@@ -401,6 +411,55 @@ each the worst in their own unit. Covered by a new check in
 synthetic frame where the ATR stop fires and the fixed stop
 does not. The full suite is 240 checks, all passing.)
 
+### Dynamic position sizing by volatility (2026-12-12)
+
+`python bot.py backtest --dynamic-sizing` vs the same run without
+it — both on the SAME fetched klines (real 1h klines from
+`data-api.binance.vision`, 31 Oct 12:00 → 12 Dec 02:00 UTC, 999
+candles per symbol, $1,000 per symbol, 0.1% taker fee, trailing
+stop 1% after +2%, fixed exits). Dynamic sizing: risk 0.2% of
+equity per trade (the baseline's own risk: 10% position × 2% fixed
+stop), stop distance 2.0× ATR (period 14), position clamped to
+2–25% of equity. The grid sizes by `capital_per_grid_pct`, so its
+row is identical in both runs (shown once).
+
+| Metric | EMA fixed 10% | EMA dynamic | RSI + MACD fixed | RSI + MACD dynamic | Grid |
+|---|---:|---:|---:|---:|---:|
+| **TOTAL — final balance** | **$2,984.89 (−0.50%)** | **$2,979.89 (−0.67%)** | **$2,923.98 (−2.53%)** | **$2,929.73 (−2.34%)** | **$2,485.13 (−17.16%)** |
+| TOTAL — buy & hold | −38.18% (mean) | −38.18% (mean) | −38.47% (mean) | −38.47% (mean) | −38.15% (mean) |
+| TOTAL — trades | 29 (11 / 18) | 29 (11 / 18) | 111 (34 / 77) | 111 (34 / 77) | 53 (38 / 15) |
+| TOTAL — win rate / max DD | 37.9% / −1.30% | 37.9% / −1.57% | 30.6% / −3.61% | 30.6% / −3.18% | 71.7% / −21.89% |
+| BTCUSDT | −0.86% (11 tr) | −1.15% (11 tr) | −1.90% (33 tr) | −1.88% (33 tr) | −17.35% (20 tr) |
+| ETHUSDT | −0.54% (9 tr) | −0.62% (9 tr) | −3.09% (35 tr) | −2.58% (35 tr) | −16.45% (9 tr) |
+| SOLUSDT | −0.11% (9 tr) | −0.24% (9 tr) | −2.61% (43 tr) | −2.56% (43 tr) | −17.69% (24 tr) |
+
+**Read this plainly: dynamic sizing is an exposure dial, not an
+edge, and on this window it cuts both ways.** Same entries, same
+exits, same trade counts — only the size of each position changes
+(mostly 5–15% of equity at these entries, vs the fixed 10%). EMA
+gets worse (−0.50% → −0.67%, max drawdown −1.30% → −1.57%): its
+calm-market entries, sized up, were the losers. RSI + MACD gets
+better (−2.53% → −2.34%) for the mirror-image reason. Combining
+dynamic sizing with the ATR exits (`--dynamic-sizing --atr`) gave
+EMA −0.58% — between the two, still behind the plain fixed
+baseline. One 42-day window cannot separate any of this from
+noise, and note the sizing targets risk at the *ATR* stop: with
+the fixed 2% exits used above, a position sized up in a calm
+market risks more than 0.2% if the fixed stop is hit. Defaults
+are **unchanged** (dynamic sizing stays off). Nothing here
+justifies live trading.
+
+(Also in this update: a fix in `strategy.atr_exit_levels` — when
+the ATR at entry is over half the entry price (a violent
+low-priced coin, or a large stop multiple), `entry − 2×ATR` goes
+to zero or negative, and a non-positive stop-loss can never
+trigger: the position rode with no stop protection at all instead
+of falling back to the fixed exits. It now returns the fallback
+`(None, None)` in that case, as it already did for a missing/NaN
+ATR. Covered, with the sizing feature, by the new
+`test_dynamic_sizing.py` — 29 checks. The full suite is 242
+checks across 8 test files, all passing.)
+
 ### Parameter tuning
 
 ```bash
@@ -688,6 +747,10 @@ IP whitelist if your IP is static. The bot never prints or logs your keys.
 | `strategy.atr.stop_mult` | `2.0` | Stop-loss sits this many ATRs below the entry |
 | `strategy.atr.take_profit_mult` | `3.0` | Take-profit sits this many ATRs above the entry |
 | `risk.position_size_pct` | `10.0` | % of balance used per trade |
+| `risk.dynamic_sizing.enabled` | `false` | When `true`, `position_size_pct` is replaced by risk-based sizing (see below); `false` keeps the fixed size |
+| `risk.dynamic_sizing.risk_pct` | `0.2` | Target loss, % of equity, if the ATR stop is hit |
+| `risk.dynamic_sizing.min_position_pct` | `2.0` | Smallest position dynamic sizing will take, % of equity |
+| `risk.dynamic_sizing.max_position_pct` | `25.0` | Largest position dynamic sizing will take, % of equity (never above 100%) |
 | `risk.max_daily_loss_pct` | `2.0` | Halt new trades for the day past this loss |
 | `risk.fee_pct` | `0.1` | Taker fee applied in simulations |
 | `account.starting_balance_usdt` | `1000.0` | Virtual / backtest starting cash |
@@ -765,6 +828,26 @@ Both signal variants share the same risk controls:
   strategy has no ATR exits — its only exits are its sell levels.
   `--atr-stop-mult` / `--atr-take-profit-mult` override the
   multiples for one run (and imply `--atr`).
+- **Dynamic position sizing by volatility** (2026-12-12, off by
+  default): with `risk.dynamic_sizing.enabled: true` (or
+  `bot.py backtest --dynamic-sizing` / `backtest.py
+  --dynamic-sizing`), the fixed `position_size_pct` is replaced by
+  `risk_pct` of equity divided by the stop distance
+  (`strategy.atr.stop_mult` × ATR as a fraction of price, ATR
+  period `strategy.atr.period`), clamped to
+  `[min_position_pct, max_position_pct]` of equity and never above
+  100% (long-only spot, no leverage). A volatile market gets a
+  smaller position, a calm one a larger position, for the same
+  dollar loss if the ATR stop is hit; at the clamps the realised
+  risk sits below/above target instead. It composes with the ATR
+  exits but does not require them — with fixed exits the ATR stop
+  distance is still the volatility measure, so a sized-up position
+  can risk more than `risk_pct` at the fixed stop. When the ATR is
+  missing or not positive, that trade falls back to the fixed
+  percent. The grid strategy ignores it (each level deploys
+  `capital_per_grid_pct`). `--sizing-risk-pct` /
+  `--sizing-min-pct` / `--sizing-max-pct` override the parameters
+  for one run (and imply `--dynamic-sizing`).
 - **Daily loss halt**: if realised losses in one UTC day reach
   `max_daily_loss_pct` of the starting balance, no new trades open until
   the next day.
@@ -929,6 +1012,7 @@ list is identical to the pre-fix run — it only corrects the curve.)
 | `tune.py` | Parameter tuning: grid-sweep EMA / RSI + MACD parameters over the same klines and rank the combinations (`bot.py tune` / `tune.py`) |
 | `test_tune.py` | Offline tests for parameter tuning + the empty-symbol-list fix (no keys/network) |
 | `test_atr.py` | Offline tests for the ATR-based stop-loss / take-profit (no keys/network) |
+| `test_dynamic_sizing.py` | Offline tests for dynamic position sizing + the ATR stop-below-zero fix (no keys/network) |
 | `strategy.py` | EMA + RSI and RSI + MACD indicators and signals |
 | `market.py` | Public Binance market-data helpers |
 | `config.yaml` | All strategy, risk and account settings |

@@ -96,6 +96,28 @@ strategy:
 risk:
   # Fraction of the available balance used for each single trade.
   position_size_pct: 10.0
+  # Dynamic position sizing by volatility (2026-12-12): when
+  # enabled, position_size_pct above is REPLACED by a risk-based
+  # fraction — risk_pct of equity divided by the stop distance
+  # (strategy.atr.stop_mult x ATR as a fraction of price, ATR
+  # period strategy.atr.period), clamped to
+  # [min_position_pct, max_position_pct] of equity (never above
+  # 100%: long-only spot, no leverage). A volatile market gets a
+  # smaller position, a calm one a larger position, for the same
+  # dollar loss if the ATR stop is hit. It composes with the ATR
+  # exits but does not require them: with fixed exits the sizing
+  # still uses the ATR stop distance as its volatility measure.
+  # The default risk_pct 0.2 matches the baseline's risk (10%
+  # position x 2% fixed stop = 0.2% of equity). Disabled by
+  # default so the historical baseline numbers stay comparable;
+  # --dynamic-sizing (plus --sizing-risk-pct / --sizing-min-pct /
+  # --sizing-max-pct) overrides it for one backtest run. The grid
+  # strategy ignores it (each level deploys capital_per_grid_pct).
+  dynamic_sizing:
+    enabled: false
+    risk_pct: 0.2
+    min_position_pct: 2.0
+    max_position_pct: 25.0
   # If realised losses in one UTC day reach this % of the starting
   # balance, no new trades are opened for the rest of the day.
   max_daily_loss_pct: 2.0
