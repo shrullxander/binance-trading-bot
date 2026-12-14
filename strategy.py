@@ -43,6 +43,15 @@ stop distance (``stop_mult`` × ATR as a fraction of price), clamped
 to a min/max position percent — so a volatile market gets a smaller
 position and a calm one a larger position for the same dollar risk
 if the stop is hit.
+
+Portfolio max-drawdown circuit breaker (see ``PortfolioBreaker``):
+when ``risk.portfolio_breaker`` is enabled, the COMBINED equity of
+every symbol is tracked against its running peak; once the drawdown
+from that peak reaches ``max_drawdown_pct`` the breaker latches —
+the caller closes every open position and opens no new entry on any
+symbol for the rest of the run. It is a portfolio-level kill switch
+on top of the per-trade exits and the per-symbol max-daily-loss
+halt, which cannot see losses adding up across symbols.
 """
 
 import math
@@ -269,8 +278,31 @@ def trailing_stop_level(entry_price, peak_price, trailing_pct,
     rises and never moving down. Returns None when disabled
     (``trailing_pct`` <= 0) or before activation — the caller still
     applies the fixed stop-loss in that case.
+
+    Unusable inputs also return None (fixed 2026-12-14): a
+    ``trailing_pct`` of 100 or more used to produce a stop at or
+    below zero, which no candle low can ever touch — the summary
+    still reported the trailing stop as on while it silently gave
+    no protection at all (the same failure the ATR stop had before
+    its below-zero guard). A negative ``activation_pct`` armed the
+    stop before the price had risen at all, and NaN/inf prices or
+    percents produced a NaN stop that likewise never triggered.
+    Falling back to the fixed stop-loss is the safe reading of a
+    mistyped config value, matching ``atr_exit_levels``.
     """
-    if trailing_pct <= 0:
+    try:
+        entry_price = float(entry_price)
+        peak_price = float(peak_price)
+        trailing_pct = float(trailing_pct)
+        activation_pct = float(activation_pct)
+    except (TypeError, ValueError):
+        return None
+    if (not math.isfinite(entry_price) or entry_price <= 0
+            or not math.isfinite(peak_price) or peak_price <= 0
+            or not math.isfinite(trailing_pct)
+            or not 0.0 < trailing_pct < 100.0
+            or not math.isfinite(activation_pct)
+            or activation_pct < 0):
         return None
     if peak_price < entry_price * (1.0 + activation_pct / 100.0):
         return None
@@ -307,3 +339,115 @@ def latest_signal(df):
     if df.empty or "signal" not in df.columns:
         return "HOLD"
     return str(df["signal"].iloc[-1])
+
+
+class PortfolioBreaker:
+    """Portfolio-level max-drawdown circuit breaker (latched).
+
+    Feed it the combined mark-to-market equity of ALL symbols
+    (cash + open positions at current prices) via ``update()``.
+    It tracks the running peak equity; when the drawdown from
+    that peak reaches ``max_drawdown_pct`` percent it latches
+    ``halted`` for good — there is no auto-reset, because a
+    breaker that re-arms into the same drawdown would just
+    re-enter the losing regime. The caller reacts to the latch:
+    close every open position, refuse every new entry, on every
+    symbol, for the rest of the run.
+
+    Disabled unless ``enabled`` is true AND the threshold is a
+    usable percent (finite, > 0, <= 100): a threshold of 0, a
+    negative, NaN/inf or a non-number leaves the breaker off
+    instead of halting on the first tick or crashing the run —
+    the same fall-back-don't-crash convention as the ATR exits
+    and dynamic sizing. ``starting_equity`` seeds the peak so a
+    portfolio that only ever loses still measures drawdown from
+    where it started, not from its first (already lower) tick.
+    """
+
+    def __init__(self, enabled=False, max_drawdown_pct=10.0,
+                 starting_equity=None):
+        try:
+            threshold = float(max_drawdown_pct)
+        except (TypeError, ValueError):
+            threshold = float("nan")
+        self.threshold_pct = threshold
+        self.enabled = bool(enabled) and math.isfinite(threshold) \
+            and 0.0 < threshold <= 100.0
+        self.halted = False
+        self.triggered_at = None
+        self.current_drawdown_pct = 0.0
+        self.worst_drawdown_pct = 0.0
+        self.peak_equity = None
+        if starting_equity is not None:
+            try:
+                start = float(starting_equity)
+            except (TypeError, ValueError):
+                start = float("nan")
+            if math.isfinite(start) and start > 0:
+                self.peak_equity = start
+
+    def update(self, equity, timestamp=None):
+        """Record one combined-equity reading.
+
+        Returns True only on the reading that trips the breaker
+        (so the caller alerts / closes positions exactly once);
+        ``halted`` stays True afterwards. Unusable readings
+        (None / NaN / inf / negative equity) are ignored.
+        """
+        if not self.enabled:
+            return False
+        try:
+            equity = float(equity)
+        except (TypeError, ValueError):
+            return False
+        if not math.isfinite(equity) or equity < 0:
+            return False
+        if self.peak_equity is None or equity > self.peak_equity:
+            self.peak_equity = equity
+        if self.peak_equity > 0:
+            drawdown = (self.peak_equity - equity) \
+                / self.peak_equity * 100.0
+        else:
+            drawdown = 0.0
+        self.current_drawdown_pct = drawdown
+        self.worst_drawdown_pct = max(self.worst_drawdown_pct, drawdown)
+        if not self.halted and drawdown >= self.threshold_pct:
+            self.halted = True
+            self.triggered_at = timestamp
+            return True
+        return False
+
+    def summary_fields(self):
+        """Breaker state as summary-dict fields (backtest results)."""
+        triggered_at = self.triggered_at
+        if triggered_at is not None and not isinstance(triggered_at, str):
+            triggered_at = triggered_at.isoformat()
+        return {
+            "portfolio_breaker_enabled": self.enabled,
+            "portfolio_max_drawdown_pct": (
+                round(self.threshold_pct, 4)
+                if math.isfinite(self.threshold_pct) else None),
+            "portfolio_breaker_triggered": self.halted,
+            "portfolio_breaker_triggered_at": triggered_at,
+            "portfolio_peak_equity_usdt": (
+                round(self.peak_equity, 2)
+                if self.peak_equity is not None else None),
+            "portfolio_drawdown_pct": round(
+                self.current_drawdown_pct, 4),
+            "portfolio_worst_drawdown_pct": round(
+                self.worst_drawdown_pct, 4),
+        }
+
+
+def portfolio_breaker_from_config(cfg, starting_equity=None):
+    """Build the breaker from ``risk.portfolio_breaker`` in config.
+
+    Absent section = disabled (the historical behaviour), matching
+    the ATR / dynamic-sizing sections.
+    """
+    section = ((cfg or {}).get("risk", {}) or {}).get(
+        "portfolio_breaker", {}) or {}
+    return PortfolioBreaker(
+        enabled=section.get("enabled", False),
+        max_drawdown_pct=section.get("max_drawdown_pct", 10.0),
+        starting_equity=starting_equity)

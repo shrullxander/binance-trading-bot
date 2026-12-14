@@ -118,6 +118,26 @@ risk:
     risk_pct: 0.2
     min_position_pct: 2.0
     max_position_pct: 25.0
+  # Portfolio-level max-drawdown circuit breaker (2026-12-13):
+  # when enabled, the COMBINED mark-to-market equity of every
+  # symbol (paper: all `symbols`; backtest: all --symbols, stepped
+  # together candle by candle; live: the single symbol) is tracked
+  # against its running peak, seeded with the combined starting
+  # balance. Once the drawdown from that peak reaches
+  # max_drawdown_pct, the breaker latches for the rest of the run:
+  # every open position is closed at the current price and no new
+  # entry opens on any symbol (a "halt" alert with reason
+  # portfolio-drawdown fires; exits carry reason
+  # portfolio-breaker). There is no auto-reset — restart the run to
+  # re-arm it. A threshold of 0 / negative / invalid disables it.
+  # It sits on top of the per-trade exits and the per-symbol
+  # max-daily-loss halt below, which cannot see losses adding up
+  # across symbols. Disabled by default so the historical baseline
+  # numbers stay comparable; --portfolio-breaker (plus
+  # --portfolio-max-drawdown-pct) overrides it for one backtest run.
+  portfolio_breaker:
+    enabled: false
+    max_drawdown_pct: 10.0
   # If realised losses in one UTC day reach this % of the starting
   # balance, no new trades are opened for the rest of the day.
   max_daily_loss_pct: 2.0

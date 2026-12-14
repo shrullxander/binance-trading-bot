@@ -15,7 +15,7 @@ Run standalone:
                        [--interval 1h] [--limit 1000]
                        [--strategy ema|rsi_macd] [--compare]
                        [--no-trailing-stop] [--atr] [--dynamic-sizing]
-                       [--alerts]
+                       [--portfolio-breaker] [--alerts]
 
 Or import run_backtest() / compare_backtests() /
 run_multi_symbol_backtest() from bot.py.
@@ -43,6 +43,17 @@ exits are replaced by levels from the ATR frozen at entry.
 --sizing-min-pct / --sizing-max-pct override the parameters) —
 the fixed position_size_pct is replaced by target risk % of equity
 divided by the ATR stop distance, clamped to a min/max fraction.
+--portfolio-breaker enables the portfolio-level max-drawdown
+circuit breaker for that run (same as risk.portfolio_breaker.enabled:
+true; --portfolio-max-drawdown-pct overrides the threshold): the
+combined equity of all symbols is tracked against its running peak
+and, once the drawdown from the peak reaches the threshold, every
+open position is closed and no new entry opens on any symbol for
+the rest of the run. With several symbols and the breaker on, the
+backtest steps all symbols together candle by candle (instead of
+one independent run per symbol) so the combined equity — and the
+halt — are real; with it off, multi-symbol runs stay independent
+exactly as before.
 """
 
 import argparse
@@ -57,8 +68,8 @@ from market import (DEFAULT_BASE_URL, drop_forming_candle, get_klines,
                     klines_to_df)
 from strategy import (add_atr, add_indicators, add_rsi_macd_indicators,
                       add_rsi_macd_signals, add_signals, atr_exit_levels,
-                      grid_levels, risk_based_position_fraction,
-                      trailing_stop_level)
+                      grid_levels, portfolio_breaker_from_config,
+                      risk_based_position_fraction, trailing_stop_level)
 
 STRATEGIES = ("ema", "rsi_macd", "grid")
 
@@ -154,6 +165,10 @@ def run_grid_backtest(cfg, symbol, interval, df, alert=None):
     capital = start_balance * capital_pct / 100.0
 
     cash = start_balance
+    # Portfolio breaker (absent/disabled section = never halts):
+    # this run's equity is the portfolio (one symbol here; the
+    # joint multi-symbol engine shares one breaker across symbols).
+    breaker = portfolio_breaker_from_config(cfg, start_balance)
     # One slot per buy level: None when empty, else the open lot
     # (entry_price, sell level, qty, entry_time).
     slots = [None] * len(buy_levels)
@@ -195,11 +210,61 @@ def run_grid_backtest(cfg, symbol, interval, df, alert=None):
                 daily_pnl[day_key(ts)] = daily_pnl.get(day_key(ts), 0.0) + pnl
                 slots[i] = None
 
+        # Portfolio breaker: mark the combined equity (cash + lots
+        # at this close) after the sells above. On the candle it
+        # trips, every open lot is closed at the close and no grid
+        # buy opens again this run — the latch outranks the
+        # max-daily-loss halt below, which only pauses one day.
+        holdings_now = sum(s_["qty"] for s_ in slots if s_ is not None)
+        if breaker.update(cash + holdings_now * price, ts):
+            if alert is not None:
+                alert(build_alert(
+                    "halt", symbol, mode="backtest", side="BUY",
+                    price=price, reason="portfolio-drawdown",
+                    cash_usdt=cash, timestamp=ts,
+                    extra={"drawdown_pct": round(
+                               breaker.current_drawdown_pct, 4),
+                           "peak_equity_usdt": round(
+                               breaker.peak_equity, 2)}))
+            for i, slot in enumerate(slots):
+                if slot is None:
+                    continue
+                proceeds = slot["qty"] * price * (1 - fee)
+                pnl = proceeds - slot["qty"] * slot["entry_price"] * (1 + fee)
+                cash += proceeds
+                trades.append({
+                    "entry_time": slot["entry_time"].isoformat(),
+                    "exit_time": ts.isoformat(),
+                    "exit_price": round(price, 2),
+                    "entry_price": round(slot["entry_price"], 2),
+                    "qty": round(slot["qty"], 6),
+                    "pnl_usdt": round(pnl, 2),
+                    "reason": "portfolio-breaker",
+                })
+                if alert is not None:
+                    alert(build_alert("exit", symbol, mode="backtest",
+                                      side="SELL", price=price,
+                                      qty=slot["qty"],
+                                      reason="portfolio-breaker",
+                                      pnl_usdt=pnl, cash_usdt=cash,
+                                      timestamp=ts))
+                daily_pnl[day_key(ts)] = daily_pnl.get(
+                    day_key(ts), 0.0) + pnl
+                slots[i] = None
+
         # Buys: every empty slot whose level this candle touched.
         halted = daily_pnl.get(day_key(ts), 0.0) <= -max_daily_loss
         halt_alerted = False
         for i, (buy_level, sell_level) in enumerate(buy_levels):
             if slots[i] is not None or low > buy_level:
+                continue
+            if breaker.halted:
+                if alert is not None and not halt_alerted:
+                    alert(build_alert("halt", symbol, mode="backtest",
+                                      side="BUY", price=price,
+                                      reason="portfolio-drawdown",
+                                      cash_usdt=cash, timestamp=ts))
+                    halt_alerted = True
                 continue
             if halted:
                 if alert is not None and not halt_alerted:
@@ -284,6 +349,7 @@ def run_grid_backtest(cfg, symbol, interval, df, alert=None):
         "sizing_risk_pct": 0.0,
         "sizing_min_position_pct": 0.0,
         "sizing_max_position_pct": 0.0,
+        **breaker.summary_fields(),
         "starting_balance_usdt": start_balance,
         "final_balance_usdt": round(cash, 2),
         "total_return_pct": round((cash / start_balance - 1.0) * 100.0, 2),
@@ -318,7 +384,12 @@ def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None,
     risk = cfg["risk"]
     start_balance = float(cfg["account"]["starting_balance_usdt"])
     fee = float(risk.get("fee_pct", 0.1)) / 100.0
-    pos_pct = float(risk["position_size_pct"]) / 100.0
+    # Clamp to [0, 100%]: position_size_pct above 100 used to spend
+    # more than the cash balance (cash went negative — silent
+    # leverage on a long-only spot bot), while dynamic sizing was
+    # already capped at 100% for exactly that reason (fixed
+    # 2026-12-13; paper/live TraderState clamps the same way).
+    pos_pct = min(max(float(risk["position_size_pct"]) / 100.0, 0.0), 1.0)
     sl_pct = float(strat["stop_loss_pct"]) / 100.0
     tp_pct = float(strat["take_profit_pct"]) / 100.0
     # Trailing stop (0 = disabled; absent keys keep the old behaviour).
@@ -339,6 +410,10 @@ def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None,
     sizing_min_pct = float(sizing_cfg.get("min_position_pct", 2.0))
     sizing_max_pct = float(sizing_cfg.get("max_position_pct", 25.0))
     max_daily_loss = float(risk["max_daily_loss_pct"]) / 100.0 * start_balance
+    # Portfolio breaker (absent/disabled section = never halts).
+    # One symbol here, so this run's equity is the portfolio; the
+    # joint multi-symbol engine shares one breaker across symbols.
+    breaker = portfolio_breaker_from_config(cfg, start_balance)
 
     if df is None:
         raw = get_klines(symbol, interval, limit=limit, base_url=base_url)
@@ -438,7 +513,47 @@ def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None,
                 daily_pnl[day_key(ts)] = daily_pnl.get(day_key(ts), 0.0) + pnl
                 qty, entry_price, peak_price, entry_time = 0.0, 0.0, 0.0, None
                 atr_at_entry = None
-        elif row["signal"] == "BUY":
+        # Portfolio breaker: mark equity (cash + position at this
+        # close) after any exit above, before any entry below — so
+        # the per-trade exits get first say on this candle, and a
+        # tripped breaker still blocks this candle's BUY. On the
+        # tripping candle an open position is closed at the close
+        # (reason "portfolio-breaker"); the latch then refuses
+        # every later entry for the rest of the run.
+        if breaker.update(cash + qty * price, ts):
+            if alert is not None:
+                alert(build_alert(
+                    "halt", symbol, mode="backtest", side="BUY",
+                    price=price, reason="portfolio-drawdown",
+                    cash_usdt=cash, timestamp=ts,
+                    extra={"drawdown_pct": round(
+                               breaker.current_drawdown_pct, 4),
+                           "peak_equity_usdt": round(
+                               breaker.peak_equity, 2)}))
+            if qty > 0:
+                proceeds = qty * price * (1 - fee)
+                pnl = proceeds - (qty * entry_price * (1 + fee))
+                cash += proceeds
+                trades.append({
+                    "entry_time": entry_time.isoformat(),
+                    "exit_time": ts.isoformat(),
+                    "exit_price": round(price, 2),
+                    "entry_price": round(entry_price, 2),
+                    "qty": round(qty, 6),
+                    "pnl_usdt": round(pnl, 2),
+                    "reason": "portfolio-breaker",
+                })
+                if alert is not None:
+                    alert(build_alert("exit", symbol, mode="backtest",
+                                      side="SELL", price=price, qty=qty,
+                                      reason="portfolio-breaker",
+                                      pnl_usdt=pnl, cash_usdt=cash,
+                                      timestamp=ts))
+                daily_pnl[day_key(ts)] = daily_pnl.get(
+                    day_key(ts), 0.0) + pnl
+                qty, entry_price, peak_price, entry_time = 0.0, 0.0, 0.0, None
+                atr_at_entry = None
+        if qty == 0 and row["signal"] == "BUY":
             # Max-daily-loss halt: no new entries for the rest of the
             # day. A skipped entry still records this candle's equity
             # below — the old code used `continue` here, which dropped
@@ -459,7 +574,13 @@ def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None,
                     sizing_min_pct, sizing_max_pct)
                 if fraction is not None:
                     spend = cash * fraction
-            if halted:
+            if breaker.halted:
+                if alert is not None:
+                    alert(build_alert("halt", symbol, mode="backtest",
+                                      side="BUY", price=price,
+                                      reason="portfolio-drawdown",
+                                      cash_usdt=cash, timestamp=ts))
+            elif halted:
                 if alert is not None:
                     alert(build_alert("halt", symbol, mode="backtest",
                                       side="BUY", price=price,
@@ -539,6 +660,7 @@ def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None,
         "sizing_risk_pct": sizing_risk_pct,
         "sizing_min_position_pct": sizing_min_pct,
         "sizing_max_position_pct": sizing_max_pct,
+        **breaker.summary_fields(),
         "starting_balance_usdt": start_balance,
         "final_balance_usdt": round(cash, 2),
         "total_return_pct": round((cash / start_balance - 1.0) * 100.0, 2),
@@ -551,6 +673,21 @@ def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None,
         "total_pnl_usdt": round(cash - start_balance, 2),
     }
     return summary, pd.DataFrame(trades)
+
+
+def _breaker_line(summary):
+    if summary.get("portfolio_breaker_enabled"):
+        line = (f"on, halt all symbols at "
+                f"{summary.get('portfolio_max_drawdown_pct'):g}% "
+                f"drawdown from peak equity")
+        if summary.get("portfolio_breaker_triggered"):
+            line += (f" — TRIGGERED at "
+                     f"{summary.get('portfolio_breaker_triggered_at')}")
+        else:
+            line += (f" — not triggered (worst drawdown "
+                     f"{summary.get('portfolio_worst_drawdown_pct', 0.0):.2f}%)")
+        return line
+    return "off"
 
 
 def _sizing_line(summary):
@@ -579,6 +716,7 @@ def print_summary(summary):
     else:
         print("ATR stops:       off (fixed stop-loss / take-profit)")
     print(f"Dynamic sizing:  {_sizing_line(summary)}")
+    print(f"Portfolio breaker: {_breaker_line(summary)}")
     print(f"Starting balance:  ${summary['starting_balance_usdt']:,.2f}")
     print(f"Final balance:     ${summary['final_balance_usdt']:,.2f}")
     print(f"Total return:      {summary['total_return_pct']:+.2f}%")
@@ -636,6 +774,7 @@ def print_comparison(results):
     else:
         print("ATR stops: off (fixed stop-loss / take-profit)")
     print(f"Dynamic sizing: {_sizing_line(first)}")
+    print(f"Portfolio breaker: {_breaker_line(first)}")
     print(f"Starting balance: ${first['starting_balance_usdt']:,.2f}")
     rows = [
         ("Candles", lambda s: str(s["candles"])),
@@ -754,21 +893,429 @@ def aggregate_summaries(summaries):
         "wins": wins,
         "losses": losses,
         "win_rate_pct": round(100.0 * wins / trades, 2) if trades else 0.0,
-        # Worst single-symbol drawdown (see docstring).
+        # Worst single-symbol drawdown (see docstring). The joint
+        # portfolio-breaker engine replaces this with the combined
+        # equity curve's drawdown, which it actually tracks.
         "max_drawdown_pct": min(s["max_drawdown_pct"] for s in summaries),
         "total_pnl_usdt": round(final - starting, 2),
+        # Breaker state: enabled/threshold from the runs, triggered
+        # if any run tripped. Peak/drawdown stay None here — summed
+        # independent runs have no combined equity curve to claim
+        # them from; the joint engine fills in the real figures.
+        "portfolio_breaker_enabled": bool(
+            summaries[0].get("portfolio_breaker_enabled", False)),
+        "portfolio_max_drawdown_pct": summaries[0].get(
+            "portfolio_max_drawdown_pct"),
+        "portfolio_breaker_triggered": any(
+            s.get("portfolio_breaker_triggered", False) for s in summaries),
+        "portfolio_breaker_triggered_at": min(
+            (s["portfolio_breaker_triggered_at"] for s in summaries
+             if s.get("portfolio_breaker_triggered_at")), default=None),
+        "portfolio_peak_equity_usdt": None,
+        "portfolio_drawdown_pct": None,
+        "portfolio_worst_drawdown_pct": None,
     }
 
 
+def _run_joint_portfolio_backtest(cfg, symbols, interval, limit, base_url,
+                                  strategy_name, alert=None, dfs=None):
+    """Multi-symbol backtest with the portfolio breaker ON.
+
+    All symbols step together candle by candle over the union of
+    their timestamps (a symbol with no candle at a timestamp keeps
+    its last price for marking equity and does not trade), sharing
+    ONE PortfolioBreaker over the combined equity — each symbol
+    still starts with the full starting balance, as in the
+    independent multi-symbol run. Per candle: exits on every
+    symbol first, then the breaker marks combined equity (tripping
+    closes every open position at the last price and latches), then
+    entries on every symbol unless halted. With a threshold that
+    never trips, per-symbol results match the independent runs;
+    the aggregate max drawdown is the combined equity curve's.
+    """
+    strat = cfg["strategy"]
+    risk = cfg["risk"]
+    start_balance = float(cfg["account"]["starting_balance_usdt"])
+    fee = float(risk.get("fee_pct", 0.1)) / 100.0
+    pos_pct = min(max(float(risk["position_size_pct"]) / 100.0, 0.0), 1.0)
+    sl_pct = float(strat["stop_loss_pct"]) / 100.0
+    tp_pct = float(strat["take_profit_pct"]) / 100.0
+    trailing_pct = float(strat.get("trailing_stop_pct", 0.0))
+    activation_pct = float(strat.get("trailing_activation_pct", 2.0))
+    atr_cfg = strat.get("atr", {}) or {}
+    atr_enabled = bool(atr_cfg.get("enabled", False))
+    atr_period = int(atr_cfg.get("period", 14))
+    atr_sl_mult = float(atr_cfg.get("stop_mult", 2.0))
+    atr_tp_mult = float(atr_cfg.get("take_profit_mult", 3.0))
+    sizing_cfg = risk.get("dynamic_sizing", {}) or {}
+    sizing_enabled = bool(sizing_cfg.get("enabled", False)) \
+        and strategy_name != "grid"
+    sizing_risk_pct = float(sizing_cfg.get("risk_pct", 0.2))
+    sizing_min_pct = float(sizing_cfg.get("min_position_pct", 2.0))
+    sizing_max_pct = float(sizing_cfg.get("max_position_pct", 25.0))
+    max_daily_loss = float(risk["max_daily_loss_pct"]) / 100.0 \
+        * start_balance
+    grid_cfg = strat.get("grid", {}) or {}
+    grid_levels_n = int(grid_cfg.get("levels", 10))
+    grid_spacing = float(grid_cfg.get("spacing_pct", 1.0))
+    grid_capital_pct = float(grid_cfg.get("capital_per_grid_pct", 10.0))
+
+    states = {}
+    all_ts = set()
+    for symbol in symbols:
+        if dfs is not None and symbol in dfs:
+            df = dfs[symbol].copy()
+        else:
+            raw = get_klines(symbol, interval, limit=limit,
+                             base_url=base_url)
+            df = drop_forming_candle(klines_to_df(raw))
+        df, warmup = _apply_strategy(df, cfg, strategy_name)
+        if len(df) <= warmup:
+            raise ValueError(
+                f"not enough candles for {symbol}: {len(df)} fetched, "
+                f"but the {strategy_name} indicators need {warmup} "
+                f"warm-up candles before the first signal (fetch more "
+                f"with --limit, or use a symbol with more history)")
+        df = df.iloc[warmup:]
+        rows = {ts: row for ts, row in df.iterrows()}
+        all_ts.update(rows)
+        state = {
+            "df": df, "rows": rows, "cash": start_balance, "qty": 0.0,
+            "entry_price": 0.0, "peak_price": 0.0, "atr_at_entry": None,
+            "entry_time": None, "trades": [], "equity_curve": [],
+            "daily_pnl": {}, "last_price": None, "slots": None,
+            "buy_levels": None,
+        }
+        if strategy_name == "grid":
+            anchor = float(df["close"].iloc[0])
+            state["anchor"] = anchor
+            state["buy_levels"] = grid_levels(
+                anchor, grid_levels_n, grid_spacing)
+            state["slots"] = [None] * len(state["buy_levels"])
+        states[symbol] = state
+
+    breaker = portfolio_breaker_from_config(
+        cfg, start_balance * len(symbols))
+    combined_curve = []
+
+    def day_key(ts):
+        return ts.date().isoformat()
+
+    def holdings_qty(state):
+        if strategy_name == "grid":
+            return sum(s["qty"] for s in state["slots"] if s is not None)
+        return state["qty"]
+
+    def equity_of(state):
+        price = state["last_price"]
+        if price is None:
+            return state["cash"]
+        return state["cash"] + holdings_qty(state) * price
+
+    def close_signal_position(symbol, state, ts, price, reason):
+        proceeds = state["qty"] * price * (1 - fee)
+        pnl = proceeds - state["qty"] * state["entry_price"] * (1 + fee)
+        state["cash"] += proceeds
+        state["trades"].append({
+            "entry_time": state["entry_time"].isoformat(),
+            "exit_time": ts.isoformat(), "exit_price": round(price, 2),
+            "entry_price": round(state["entry_price"], 2),
+            "qty": round(state["qty"], 6),
+            "pnl_usdt": round(pnl, 2), "reason": reason})
+        if alert is not None:
+            alert(build_alert("exit", symbol, mode="backtest",
+                              side="SELL", price=price, qty=state["qty"],
+                              reason=reason, pnl_usdt=pnl,
+                              cash_usdt=state["cash"], timestamp=ts))
+        state["daily_pnl"][day_key(ts)] = state["daily_pnl"].get(
+            day_key(ts), 0.0) + pnl
+        state["qty"] = 0.0
+        state["entry_price"] = 0.0
+        state["peak_price"] = 0.0
+        state["entry_time"] = None
+        state["atr_at_entry"] = None
+
+    def close_grid_lot(symbol, state, ts, price, slot, reason):
+        proceeds = slot["qty"] * price * (1 - fee)
+        pnl = proceeds - slot["qty"] * slot["entry_price"] * (1 + fee)
+        state["cash"] += proceeds
+        state["trades"].append({
+            "entry_time": slot["entry_time"].isoformat(),
+            "exit_time": ts.isoformat(), "exit_price": round(price, 2),
+            "entry_price": round(slot["entry_price"], 2),
+            "qty": round(slot["qty"], 6),
+            "pnl_usdt": round(pnl, 2), "reason": reason})
+        if alert is not None:
+            alert(build_alert("exit", symbol, mode="backtest",
+                              side="SELL", price=price, qty=slot["qty"],
+                              reason=reason, pnl_usdt=pnl,
+                              cash_usdt=state["cash"], timestamp=ts))
+        state["daily_pnl"][day_key(ts)] = state["daily_pnl"].get(
+            day_key(ts), 0.0) + pnl
+
+    for ts in sorted(all_ts):
+        present = {}
+        for symbol in symbols:
+            row = states[symbol]["rows"].get(ts)
+            if row is not None:
+                present[symbol] = row
+                states[symbol]["last_price"] = float(row["close"])
+
+        # Phase 1: exits on every symbol with a candle here.
+        for symbol, row in present.items():
+            state = states[symbol]
+            price = float(row["close"])
+            if strategy_name == "grid":
+                high = float(row["high"])
+                for i, slot in enumerate(state["slots"]):
+                    if slot is not None and high >= slot["sell"]:
+                        close_grid_lot(symbol, state, ts, slot["sell"],
+                                       slot, "grid-sell")
+                        state["slots"][i] = None
+            elif state["qty"] > 0:
+                state["peak_price"] = max(state["peak_price"],
+                                          float(row["high"]))
+                trail = trailing_stop_level(
+                    state["entry_price"], state["peak_price"],
+                    trailing_pct, activation_pct)
+                sl_price, tp_price = (None, None)
+                if atr_enabled:
+                    sl_price, tp_price = atr_exit_levels(
+                        state["entry_price"], state["atr_at_entry"],
+                        atr_sl_mult, atr_tp_mult)
+                if sl_price is None:
+                    sl_price = state["entry_price"] * (1 - sl_pct)
+                if tp_price is None:
+                    tp_price = state["entry_price"] * (1 + tp_pct)
+                exit_price, reason = None, None
+                if float(row["low"]) <= sl_price:
+                    exit_price, reason = sl_price, "stop-loss"
+                elif trail is not None and float(row["low"]) <= trail:
+                    exit_price, reason = trail, "trailing-stop"
+                elif float(row["high"]) >= tp_price:
+                    exit_price, reason = tp_price, "take-profit"
+                elif row["signal"] == "SELL":
+                    exit_price, reason = price, "signal"
+                if exit_price is not None:
+                    close_signal_position(symbol, state, ts,
+                                          exit_price, reason)
+
+        # Phase 2: the breaker marks COMBINED equity; tripping
+        # closes every open position on every symbol at its last
+        # price and latches the halt for the rest of the run.
+        combined = sum(equity_of(states[s]) for s in symbols)
+        if breaker.update(combined, ts):
+            if alert is not None:
+                alert(build_alert(
+                    "halt", "ALL", mode="backtest", side="BUY",
+                    reason="portfolio-drawdown",
+                    cash_usdt=sum(states[s]["cash"] for s in symbols),
+                    timestamp=ts,
+                    extra={"drawdown_pct": round(
+                               breaker.current_drawdown_pct, 4),
+                           "peak_equity_usdt": round(
+                               breaker.peak_equity, 2),
+                           "symbols": list(symbols)}))
+            for symbol in symbols:
+                state = states[symbol]
+                price = state["last_price"]
+                if price is None:
+                    continue
+                if strategy_name == "grid":
+                    for i, slot in enumerate(state["slots"]):
+                        if slot is not None:
+                            close_grid_lot(symbol, state, ts, price,
+                                           slot, "portfolio-breaker")
+                            state["slots"][i] = None
+                elif state["qty"] > 0:
+                    close_signal_position(symbol, state, ts, price,
+                                          "portfolio-breaker")
+
+        # Phase 3: entries, unless the breaker has latched.
+        for symbol, row in present.items():
+            state = states[symbol]
+            price = float(row["close"])
+            if strategy_name == "grid":
+                low = float(row["low"])
+                halted_day = state["daily_pnl"].get(
+                    day_key(ts), 0.0) <= -max_daily_loss
+                halt_alerted = False
+                capital = start_balance * grid_capital_pct / 100.0
+                for i, (buy_level, sell_level) in enumerate(
+                        state["buy_levels"]):
+                    if state["slots"][i] is not None or low > buy_level:
+                        continue
+                    if breaker.halted or halted_day:
+                        if alert is not None and not halt_alerted:
+                            alert(build_alert(
+                                "halt", symbol, mode="backtest",
+                                side="BUY", price=price,
+                                reason=("portfolio-drawdown"
+                                        if breaker.halted
+                                        else "max-daily-loss"),
+                                cash_usdt=state["cash"], timestamp=ts))
+                            halt_alerted = True
+                        continue
+                    if capital <= 0 or state["cash"] < capital:
+                        continue
+                    buy_qty = capital / (buy_level * (1 + fee))
+                    state["cash"] -= capital
+                    state["slots"][i] = {
+                        "entry_price": buy_level, "sell": sell_level,
+                        "qty": buy_qty, "entry_time": ts}
+                    if alert is not None:
+                        alert(build_alert(
+                            "entry", symbol, mode="backtest", side="BUY",
+                            price=buy_level, qty=buy_qty,
+                            reason="grid-buy", cash_usdt=state["cash"],
+                            timestamp=ts))
+            elif state["qty"] == 0 and row["signal"] == "BUY":
+                halted_day = state["daily_pnl"].get(
+                    day_key(ts), 0.0) <= -max_daily_loss
+                spend = state["cash"] * pos_pct
+                if sizing_enabled and "atr" in state["df"].columns:
+                    try:
+                        atr_now = float(row["atr"])
+                    except (TypeError, ValueError):
+                        atr_now = None
+                    fraction = risk_based_position_fraction(
+                        price, atr_now, sizing_risk_pct, atr_sl_mult,
+                        sizing_min_pct, sizing_max_pct)
+                    if fraction is not None:
+                        spend = state["cash"] * fraction
+                if breaker.halted or halted_day:
+                    if alert is not None:
+                        alert(build_alert(
+                            "halt", symbol, mode="backtest", side="BUY",
+                            price=price,
+                            reason=("portfolio-drawdown"
+                                    if breaker.halted
+                                    else "max-daily-loss"),
+                            cash_usdt=state["cash"], timestamp=ts))
+                elif spend > 0:
+                    buy_qty = spend / (price * (1 + fee))
+                    state["cash"] -= spend
+                    state["qty"] = buy_qty
+                    state["entry_price"] = price
+                    state["peak_price"] = price
+                    state["atr_at_entry"] = None
+                    if atr_enabled and "atr" in state["df"].columns:
+                        try:
+                            state["atr_at_entry"] = float(row["atr"])
+                        except (TypeError, ValueError):
+                            state["atr_at_entry"] = None
+                    state["entry_time"] = ts
+                    if alert is not None:
+                        alert(build_alert(
+                            "entry", symbol, mode="backtest", side="BUY",
+                            price=price, qty=buy_qty, reason="signal",
+                            cash_usdt=state["cash"], timestamp=ts))
+
+        for symbol in symbols:
+            states[symbol]["equity_curve"].append(
+                equity_of(states[symbol]))
+        combined_curve.append(
+            sum(equity_of(states[s]) for s in symbols))
+
+    # Close anything still open at each symbol's last close.
+    results = []
+    for symbol in symbols:
+        state = states[symbol]
+        df = state["df"]
+        last_ts = df.index[-1]
+        last_price = float(df["close"].iloc[-1])
+        if strategy_name == "grid":
+            for i, slot in enumerate(state["slots"]):
+                if slot is not None:
+                    close_grid_lot(symbol, state, last_ts, last_price,
+                                   slot, "close-at-end")
+                    state["slots"][i] = None
+        elif state["qty"] > 0:
+            close_signal_position(symbol, state, last_ts, last_price,
+                                  "close-at-end")
+        state["equity_curve"].append(state["cash"])
+        closed = state["trades"]
+        wins = [t for t in closed if t["pnl_usdt"] > 0]
+        losses = [t for t in closed if t["pnl_usdt"] <= 0]
+        equity = pd.Series(state["equity_curve"])
+        peak = equity.cummax()
+        max_dd = float(((equity - peak)
+                        / peak.replace(0, float("nan"))).min() * 100.0)
+        first_close = float(df["close"].iloc[0])
+        summary = {
+            "strategy": strategy_name,
+            "symbol": symbol,
+            "interval": interval,
+            "candles": int(len(df)),
+            "period_start": df.index[0].isoformat(),
+            "period_end": df.index[-1].isoformat(),
+            "trailing_stop_pct": (0.0 if strategy_name == "grid"
+                                  else trailing_pct),
+            "trailing_activation_pct": activation_pct,
+            "atr_enabled": atr_enabled and strategy_name != "grid",
+            "atr_period": atr_period,
+            "atr_stop_mult": atr_sl_mult,
+            "atr_take_profit_mult": atr_tp_mult,
+            "dynamic_sizing_enabled": sizing_enabled,
+            "sizing_risk_pct": (sizing_risk_pct
+                                if strategy_name != "grid" else 0.0),
+            "sizing_min_position_pct": (
+                sizing_min_pct if strategy_name != "grid" else 0.0),
+            "sizing_max_position_pct": (
+                sizing_max_pct if strategy_name != "grid" else 0.0),
+            **breaker.summary_fields(),
+            "starting_balance_usdt": start_balance,
+            "final_balance_usdt": round(state["cash"], 2),
+            "total_return_pct": round(
+                (state["cash"] / start_balance - 1.0) * 100.0, 2),
+            "buy_and_hold_pct": round(
+                (last_price / first_close - 1.0) * 100.0, 2),
+            "trades": len(closed),
+            "wins": len(wins),
+            "losses": len(losses),
+            "win_rate_pct": round(
+                100.0 * len(wins) / len(closed), 2) if closed else 0.0,
+            "max_drawdown_pct": round(max_dd, 2)
+            if pd.notna(max_dd) else 0.0,
+            "total_pnl_usdt": round(state["cash"] - start_balance, 2),
+        }
+        if strategy_name == "grid":
+            summary.update({
+                "grid_levels": grid_levels_n,
+                "grid_spacing_pct": grid_spacing,
+                "grid_capital_per_grid_pct": grid_capital_pct,
+                "grid_anchor_price": round(state["anchor"], 2),
+            })
+        results.append((summary, pd.DataFrame(closed)))
+
+    combined_curve.append(sum(states[s]["cash"] for s in symbols))
+    aggregate = aggregate_summaries([s for s, _ in results])
+    combined = pd.Series(combined_curve)
+    peak = combined.cummax()
+    combined_dd = float(((combined - peak)
+                         / peak.replace(0, float("nan"))).min() * 100.0)
+    aggregate["max_drawdown_pct"] = round(combined_dd, 2) \
+        if pd.notna(combined_dd) else 0.0
+    aggregate.update(breaker.summary_fields())
+    return results, aggregate
+
+
 def run_multi_symbol_backtest(cfg, symbols=None, interval=None, limit=None,
-                              base_url=None, strategy_name="ema", alert=None):
+                              base_url=None, strategy_name="ema", alert=None,
+                              dfs=None):
     """Run one backtest per symbol; return (results, aggregate).
 
     ``results`` is a list of (summary, trades) in ``symbols`` order;
     ``aggregate`` is the combined view from aggregate_summaries().
     Each symbol fetches its own klines and runs with the full
     starting balance, so per-symbol numbers stay directly comparable
-    with a single-symbol run.
+    with a single-symbol run. ``dfs`` optionally supplies pre-fetched
+    klines per symbol (tests / callers reusing one fetch).
+
+    With the portfolio breaker enabled and more than one symbol,
+    the symbols instead step together in the joint engine
+    (_run_joint_portfolio_backtest) so the breaker sees the real
+    combined equity and halts every symbol at once.
     """
     interval = interval or cfg["interval"]
     limit = limit or cfg.get("limit", 1000)
@@ -782,11 +1329,18 @@ def run_multi_symbol_backtest(cfg, symbols=None, interval=None, limit=None,
             "run_multi_symbol_backtest needs at least one symbol "
             "(got an empty list — check the symbols passed in, or "
             "the `symbols` list in config.yaml)")
+    breaker = portfolio_breaker_from_config(cfg)
+    if breaker.enabled and len(symbols) > 1:
+        return _run_joint_portfolio_backtest(
+            cfg, symbols, interval, limit, base_url, strategy_name,
+            alert=alert, dfs=dfs)
     results = []
     for symbol in symbols:
-        summary, trades = run_backtest(cfg, symbol=symbol, interval=interval,
-                                       limit=limit, base_url=base_url,
-                                       strategy_name=strategy_name, alert=alert)
+        summary, trades = run_backtest(
+            cfg, symbol=symbol, interval=interval, limit=limit,
+            base_url=base_url, strategy_name=strategy_name, alert=alert,
+            df=(dfs[symbol].copy()
+                if dfs is not None and symbol in dfs else None))
         results.append((summary, trades))
     return results, aggregate_summaries([s for s, _ in results])
 
@@ -801,12 +1355,19 @@ def print_multi_symbol(results, aggregate):
     first = summaries[0]
     print(f"\n===== Multi-symbol backtest [{first['strategy']}]: "
           f"{first['interval']} =====")
-    print("Each symbol ran independently with the full starting "
-          f"balance (${first['starting_balance_usdt']:,.2f}); the TOTAL "
+    print(("All symbols stepped together with the full starting "
+           if aggregate.get("portfolio_breaker_enabled") else
+           "Each symbol ran independently with the full starting ")
+          + f"balance (${first['starting_balance_usdt']:,.2f}); the TOTAL "
           "column sums them, so it is the return on "
           f"${aggregate['starting_balance_usdt']:,.2f} combined capital.")
     print("Buy & hold (total) is the mean of the per-symbol figures; "
-          "max drawdown (total) is the worst single-symbol drawdown.")
+          "max drawdown (total) is the worst single-symbol drawdown"
+          + (" — except with the portfolio breaker on, when all "
+             "symbols step together and the total drawdown is the "
+             "combined equity curve's."
+             if aggregate.get("portfolio_breaker_enabled") else "."))
+    print(f"Portfolio breaker: {_breaker_line(aggregate)}")
     rows = [
         ("Candles", lambda s: str(s["candles"])),
         ("Period start",
@@ -908,6 +1469,48 @@ def add_dynamic_sizing_arguments(parser):
     return parser
 
 
+def apply_portfolio_breaker_overrides(cfg, enabled=None,
+                                      max_drawdown_pct=None):
+    """Apply --portfolio-breaker CLI overrides; return config to use.
+
+    A threshold flag implies enabling (unless an explicit
+    --no-portfolio-breaker was given), mirroring the --atr /
+    --dynamic-sizing flags. The input config is never mutated.
+    Shared by backtest.py and bot.py backtest.
+    """
+    if enabled is None and max_drawdown_pct is None:
+        return cfg
+    cfg = copy.deepcopy(cfg)
+    breaker_cfg = cfg.setdefault("risk", {}).setdefault(
+        "portfolio_breaker", {})
+    if enabled is not None:
+        breaker_cfg["enabled"] = bool(enabled)
+    else:
+        breaker_cfg["enabled"] = True
+    if max_drawdown_pct is not None:
+        breaker_cfg["max_drawdown_pct"] = max_drawdown_pct
+    return cfg
+
+
+def add_portfolio_breaker_arguments(parser):
+    """Shared --portfolio-breaker flags for backtest.py / bot.py."""
+    parser.add_argument("--portfolio-breaker",
+                        action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Enable (--portfolio-breaker) or disable "
+                             "(--no-portfolio-breaker) the portfolio "
+                             "max-drawdown circuit breaker for this "
+                             "run (overrides "
+                             "risk.portfolio_breaker.enabled).")
+    parser.add_argument("--portfolio-max-drawdown-pct", type=float,
+                        default=None,
+                        help="Halt all symbols at this %% drawdown "
+                             "from peak combined equity, e.g. 10.0 "
+                             "(implies --portfolio-breaker unless "
+                             "--no-portfolio-breaker is given).")
+    return parser
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Backtest the EMA+RSI, RSI+MACD and grid strategies.")
@@ -942,6 +1545,7 @@ def main():
                              "e.g. 3.0 (implies --atr unless --no-atr is "
                              "given).")
     add_dynamic_sizing_arguments(parser)
+    add_portfolio_breaker_arguments(parser)
     parser.add_argument("--alerts", action=argparse.BooleanOptionalAction,
                         default=None,
                         help="Emit trade alerts (JSON lines to stdout + "
@@ -980,6 +1584,9 @@ def main():
         risk_pct=args.sizing_risk_pct,
         min_position_pct=args.sizing_min_pct,
         max_position_pct=args.sizing_max_pct)
+    cfg = apply_portfolio_breaker_overrides(
+        cfg, enabled=args.portfolio_breaker,
+        max_drawdown_pct=args.portfolio_max_drawdown_pct)
     symbols = resolve_symbols(cfg, args.symbols, args.symbol)
     # Backtests only emit alerts with --alerts (their tables stay clean
     # otherwise); the config switch does not turn them on here.

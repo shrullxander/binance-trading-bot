@@ -39,6 +39,13 @@ max-daily-loss halt. Run all three on the same data with
   a ranked table (total return, win rate, profit factor, max
   drawdown, trades) with the best set per strategy — see
   [Parameter tuning](#parameter-tuning)
+- **Walk-forward validation** (`bot.py walkforward` /
+  `walkforward.py`): the overfitting check tuning asks for — cut
+  the klines into sequential folds, tune on each rolling train
+  window only, then run the winning set unchanged on the window
+  that follows (out-of-sample), against the untouched default
+  config and buy & hold on that same test slice — see
+  [Walk-forward validation](#walk-forward-validation-2026-12-14)
 - **Multi-symbol backtests** (`--symbols BTCUSDT,ETHUSDT,SOLUSDT` or
   the `symbols` list in `config.yaml`): one run per symbol, each with
   the full starting balance, plus a combined total
@@ -68,6 +75,17 @@ max-daily-loss halt. Run all three on the same data with
   `--dynamic-sizing` / `--no-dynamic-sizing` (plus
   `--sizing-risk-pct` / `--sizing-min-pct` / `--sizing-max-pct`)
   override it for one backtest run
+- **Portfolio max-drawdown circuit breaker**
+  (`risk.portfolio_breaker`, off by default): the combined
+  mark-to-market equity of all symbols is tracked against its
+  running peak; once the drawdown from that peak reaches
+  `max_drawdown_pct` (default 10%), every open position is closed
+  and no new entry opens on any symbol for the rest of the run
+  (latched, no auto-reset; a `portfolio-drawdown` halt alert
+  fires). `--portfolio-breaker` / `--no-portfolio-breaker` (plus
+  `--portfolio-max-drawdown-pct`) override it for one backtest
+  run; multi-symbol backtests then step all symbols together
+  candle by candle so the combined equity is real
 - **Live mode is triple-gated and OFF by default** — it cannot place a
   real order by accident (see [Live trading](#live-trading))
 - **Testnet-first**: live mode defaults to the Binance Spot Testnet,
@@ -129,12 +147,23 @@ python backtest.py --compare --symbols BTCUSDT,ETHUSDT
 # same data — the summary also records the trailing-stop settings):
 python backtest.py --no-trailing-stop
 python bot.py backtest --no-trailing-stop
+# Portfolio max-drawdown circuit breaker: halt ALL symbols (close
+# every position, no new entries) once combined equity falls this
+# far from its peak. Multi-symbol runs then step together:
+python bot.py backtest --portfolio-breaker
+python backtest.py --portfolio-max-drawdown-pct 5.0
 # Grid-sweep strategy parameters on the same real klines and rank
 # the combinations by return (24 EMA + 16 RSI+MACD combos by
 # default, ~5 seconds on 1000 candles):
 python bot.py tune --symbol BTCUSDT
 python bot.py tune --strategy ema --ema-fast 8,12,20 --ema-slow 26,50
 python tune.py --symbol BTCUSDT --save-json tune_results.json
+# Walk-forward validation: tune on each rolling train window, test
+# the winning set unchanged on the next window (defaults: config
+# symbols, EMA, 3 folds, 50% train; 24 combos tuned per fold):
+python bot.py walkforward
+python bot.py walkforward --symbol BTCUSDT --strategy rsi_macd --folds 4
+python walkforward.py --symbols BTCUSDT,ETHUSDT --save-json wf_results.json
 
 ### Multi-symbol backtest — BTC, ETH, SOL (2026-12-05)
 
@@ -460,6 +489,124 @@ ATR. Covered, with the sizing feature, by the new
 `test_dynamic_sizing.py` — 29 checks. The full suite is 242
 checks across 8 test files, all passing.)
 
+### Portfolio max-drawdown circuit breaker (2026-12-13)
+
+`python bot.py backtest --portfolio-breaker` vs the same run
+without it — both on the SAME fetched klines (real 1h klines from
+`data-api.binance.vision`, 1 Nov 12:00 → 13 Dec 02:00 UTC, 999
+candles per symbol, $1,000 per symbol, 0.1% taker fee, trailing
+stop 1% after +2%, fixed exits, 10% position size). With the
+breaker on and several symbols, all symbols step together candle
+by candle and one breaker watches the combined $3,000 equity
+against its peak; tripping closes every position and blocks every
+later entry. The summary records the peak, the worst drawdown and
+whether/when it tripped.
+
+| Metric | EMA no breaker | EMA breaker 10% | EMA breaker 0.5% | RSI + MACD | Grid | Grid breaker 10% |
+|---|---:|---:|---:|---:|---:|---:|
+| **TOTAL — final balance** | **$2,985.59 (−0.48%)** | **$2,985.59 (−0.48%)** | **$2,982.63 (−0.58%)** | **$2,926.81 (−2.44%)** | **$2,494.97 (−16.83%)** | **$2,706.56 (−9.78%)** |
+| TOTAL — buy & hold | −37.21% (mean) | −37.21% (mean) | −37.21% (mean) | −36.76% (mean) | −37.56% (mean) | −37.56% (mean) |
+| TOTAL — trades | 32 (13 / 19) | 32 (13 / 19) | 18 (4 / 14) | 109 (34 / 75) | 54 (39 / 15) | 54 (39 / 15) |
+| TOTAL — win rate / max DD | 40.6% / −1.30% | 40.6% / −0.89% | 22.2% / −0.60% | 31.2% / −3.61% | 72.2% / −22.06% | 72.2% / −10.36% |
+| Breaker | off | not triggered (worst DD 0.89%) | **triggered 19 Nov 15:00 UTC** | off | off | **triggered 15 Nov 01:00 UTC** |
+| BTCUSDT | −0.78% (12 tr) | −0.78% | −0.84% (9 tr) | −2.01% (34 tr) | — | −7.59% (18 tr) |
+| ETHUSDT | −0.49% (10 tr) | −0.49% | −0.48% (4 tr) | −3.03% (34 tr) | — | −10.15% (11 tr) |
+| SOLUSDT | −0.17% (10 tr) | −0.17% | −0.41% (5 tr) | −2.28% (41 tr) | — | −11.60% (25 tr) |
+
+(Max DD with the breaker on is the combined equity curve's; without
+it, the worst single symbol's, as before.)
+
+**Read this plainly: the threshold has to match the exposure, or
+the breaker is decoration.** At 10% position size the EMA
+portfolio's worst combined drawdown on this window was 0.89%, so
+the default 10% threshold never came close — identical result,
+which is the honest outcome, not a bug. Forcing a trip with a
+0.5% threshold (19 Nov) made EMA *worse* (−0.48% → −0.58%): it
+latched during a dip and sat out the later trades that recovered
+part of the loss. Where the breaker earns its keep is the grid,
+which deploys up to half the balance into falling prices: at 10%
+it tripped on 15 Nov and cut the grid's loss from −16.83% to
+−9.78% (max DD −22.06% → −10.36%). A breaker caps the tail; it
+does not create an edge, and a too-tight one just locks in a dip.
+Defaults are **unchanged** (breaker stays off). Nothing here
+justifies live trading.
+
+(Also in this update: a fix for `position_size_pct` above 100 —
+the fixed sizing spent more than the available balance (paper cash
+went negative; a live order would have exceeded the free USDT),
+silent leverage on a long-only spot bot, while dynamic sizing was
+already capped at 100% for exactly that reason. The fixed percent
+now clamps to [0, 100%] in the backtester and in paper/live
+`TraderState`. Covered, with the breaker feature, by the new
+`test_portfolio_breaker.py` — 32 checks. The full suite is 274
+checks across 9 test files, all passing.)
+
+### Walk-forward validation (2026-12-14)
+
+`python bot.py walkforward` (defaults: config `symbols`, EMA,
+3 folds, each train window 50% of the fetched candles rolling
+forward, tune.py's 24-combination EMA grid per fold) on real 1h
+klines from `data-api.binance.vision`, 2 Nov 12:00 → 14 Dec 02:00
+UTC, 999 closed candles per symbol, $1,000 per fold, 0.1% taker
+fee, 10% position size. Each fold tunes on 499 train candles,
+then runs the winning set unchanged on the next 166–168 candles;
+the default config and buy & hold cover that same test slice
+(each run drops its own indicator warm-up first). The aggregate
+compounds the sequential test windows.
+
+| Symbol | Fold | Train (in-sample) | Test (out-of-sample) | Default EMA | Buy & hold |
+|---|---:|---:|---:|---:|---:|
+| BTCUSDT | 1 | +0.07% (1 tr) | −0.36% (3 tr, 33.3% win, DD −0.54%) | +0.00% | +2.89% |
+| BTCUSDT | 2 | +0.26% (5 tr) | +0.00% (0 tr) | +0.00% | −20.87% |
+| BTCUSDT | 3 | +0.18% (5 tr) | +0.12% (1 tr, 100% win, DD −0.10%) | +0.24% | −1.20% |
+| ETHUSDT | 1 | +0.11% (1 tr) | +0.12% (2 tr, 50.0% win, DD −0.10%) | −0.08% | +2.47% |
+| ETHUSDT | 2 | +0.14% (3 tr) | −0.10% (2 tr, 0% win, DD −0.10%) | +0.20% | −11.86% |
+| ETHUSDT | 3 | +0.27% (2 tr) | +0.10% (1 tr, 100% win, DD −0.23%) | +0.12% | +3.03% |
+| SOLUSDT | 1 | +0.26% (6 tr) | +0.00% (0 tr) | +0.00% | +1.50% |
+| SOLUSDT | 2 | +0.38% (1 tr) | +0.00% (0 tr) | +0.36% | −14.73% |
+| SOLUSDT | 3 | +0.44% (7 tr) | +0.12% (4 tr, 25.0% win, DD −0.29%) | −0.13% | −2.91% |
+| **BTCUSDT compounded OOS** | | mean IS +0.17% | **−0.24%** (4 tr, 50.0% win) | **+0.24%** (2 tr) | **−19.56%** |
+| **ETHUSDT compounded OOS** | | mean IS +0.17% | **+0.12%** (5 tr, 40.0% win) | **+0.24%** (5 tr) | **−6.95%** |
+| **SOLUSDT compounded OOS** | | mean IS +0.36% | **+0.12%** (4 tr, 25.0% win) | **+0.23%** (5 tr) | **−15.97%** |
+
+Test windows: fold 1 = 23 Nov 07:00 → 30 Nov 04:00 UTC, fold 2 =
+30 Nov 05:00 → 7 Dec 02:00, fold 3 = 7 Dec 03:00 → 14 Dec 02:00.
+Winning sets were mostly slow-EMA-50 variants (`fast=20 slow=50`
+on 6 of 9 folds) that trade rarely — three folds took no
+out-of-sample trade at all.
+
+**Read this plainly: tuning did not beat the defaults
+out-of-sample on any symbol.** In-sample winners averaged
++0.17/+0.17/+0.36% per fold (BTC/ETH/SOL) and delivered
+−0.08/+0.04/+0.04% out-of-sample; compounded, the tuned sets
+made −0.24/+0.12/+0.12% against the untouched default's
++0.24/+0.24/+0.23% on the same test slices. That is the
+overfitting the tuning warning describes, measured instead of
+asserted — and exactly why no tuned set was adopted: defaults
+are **unchanged**. Both still crushed buy & hold (−19.56/−6.95/
+−15.97% compounded over the test windows) only by mostly
+sitting in cash during a crash, which is capital preservation,
+not an edge. Nothing here justifies live trading.
+
+Same fetched window, full-window comparison for context (each
+symbol $1,000, totals sum the three): EMA −0.46% (33 trades,
+36.4% win, worst DD −1.30%, buy & hold −37.48% mean), RSI + MACD
+−2.51% (109 trades, 30.3% win, worst DD −3.61%, B&H −36.62%),
+grid −16.72% (57 trades, 73.7% win, worst DD −22.03%, B&H
+−37.50%).
+
+(Also in this update: a fix for an invalid trailing stop — a
+`trailing_stop_pct` of 100 or more put the stop at or below
+zero, where no candle low can touch it, so the summary reported
+the trailing stop as on while it gave no protection at all; a
+negative `trailing_activation_pct` armed it before the price had
+risen, and NaN/inf values produced a stop that never triggered.
+`strategy.trailing_stop_level` now returns None for unusable
+inputs and the fixed stop-loss applies instead, matching the ATR
+exits' below-zero guard. Covered, with walk-forward, by the new
+`test_walkforward.py` — 35 checks. The full suite is 309 checks
+across 10 test files, all passing.)
+
 ### Parameter tuning
 
 ```bash
@@ -746,11 +893,13 @@ IP whitelist if your IP is static. The bot never prints or logs your keys.
 | `strategy.atr.period` | `14` | ATR period (candles) |
 | `strategy.atr.stop_mult` | `2.0` | Stop-loss sits this many ATRs below the entry |
 | `strategy.atr.take_profit_mult` | `3.0` | Take-profit sits this many ATRs above the entry |
-| `risk.position_size_pct` | `10.0` | % of balance used per trade |
+| `risk.position_size_pct` | `10.0` | % of balance used per trade (clamped to 0–100%: never spends past the balance) |
 | `risk.dynamic_sizing.enabled` | `false` | When `true`, `position_size_pct` is replaced by risk-based sizing (see below); `false` keeps the fixed size |
 | `risk.dynamic_sizing.risk_pct` | `0.2` | Target loss, % of equity, if the ATR stop is hit |
 | `risk.dynamic_sizing.min_position_pct` | `2.0` | Smallest position dynamic sizing will take, % of equity |
 | `risk.dynamic_sizing.max_position_pct` | `25.0` | Largest position dynamic sizing will take, % of equity (never above 100%) |
+| `risk.portfolio_breaker.enabled` | `false` | When `true`, halt ALL symbols (close every position, no new entries) at the drawdown below; `false` keeps trading (see below) |
+| `risk.portfolio_breaker.max_drawdown_pct` | `10.0` | Combined-equity drawdown from peak that trips the breaker; `0`/invalid disables it |
 | `risk.max_daily_loss_pct` | `2.0` | Halt new trades for the day past this loss |
 | `risk.fee_pct` | `0.1` | Taker fee applied in simulations |
 | `account.starting_balance_usdt` | `1000.0` | Virtual / backtest starting cash |
@@ -848,6 +997,29 @@ Both signal variants share the same risk controls:
   `capital_per_grid_pct`). `--sizing-risk-pct` /
   `--sizing-min-pct` / `--sizing-max-pct` override the parameters
   for one run (and imply `--dynamic-sizing`).
+- **Portfolio max-drawdown circuit breaker** (2026-12-13, off by
+  default): with `risk.portfolio_breaker.enabled: true` (or
+  `bot.py backtest --portfolio-breaker` / `backtest.py
+  --portfolio-breaker`), the combined mark-to-market equity of
+  every symbol — paper: all `symbols`, checked once per poll
+  round; backtest: all `--symbols`, stepped together candle by
+  candle; live: the single symbol's tracked equity — is measured
+  against its running peak, seeded with the combined starting
+  balance. When the drawdown from the peak reaches
+  `max_drawdown_pct` (default 10%), the breaker latches for the
+  rest of the run: every open position is closed at the current
+  price (exit reason `portfolio-breaker`), a halt alert with
+  reason `portfolio-drawdown` fires, and no new entry opens on
+  any symbol. There is no auto-reset; restart the run to re-arm
+  it. A threshold of 0, negative or invalid disables it instead
+  of halting on the first tick. Backtest summaries record
+  `portfolio_breaker_triggered`, the trigger time, the peak
+  equity and the worst drawdown. It composes with every strategy
+  (grid lots are closed too) and sits on top of the per-trade
+  exits and the daily halt below, which cannot see losses adding
+  up across symbols. `--portfolio-max-drawdown-pct` overrides the
+  threshold for one backtest run (and implies
+  `--portfolio-breaker`).
 - **Daily loss halt**: if realised losses in one UTC day reach
   `max_daily_loss_pct` of the starting balance, no new trades open until
   the next day.
@@ -1000,7 +1172,7 @@ list is identical to the pre-fix run — it only corrects the curve.)
 
 | File | Purpose |
 |---|---|
-| `bot.py` | CLI: `backtest` / `paper` / `live` / `report` modes |
+| `bot.py` | CLI: `backtest` / `paper` / `live` / `report` / `tune` / `walkforward` modes |
 | `report.py` | Performance report from a backtest or paper trade log (`bot.py report`) |
 | `test_report.py` | Offline tests for the performance report (no keys/network) |
 | `alerts.py` | Trade alerts: structured JSON entry/exit/halt events to stdout, `alerts.log`, optional webhook |
@@ -1011,8 +1183,11 @@ list is identical to the pre-fix run — it only corrects the curve.)
 | `test_grid.py` | Offline tests for the grid strategy (no keys/network) |
 | `tune.py` | Parameter tuning: grid-sweep EMA / RSI + MACD parameters over the same klines and rank the combinations (`bot.py tune` / `tune.py`) |
 | `test_tune.py` | Offline tests for parameter tuning + the empty-symbol-list fix (no keys/network) |
+| `walkforward.py` | Walk-forward validation: tune on each rolling train window, test unchanged on the next (`bot.py walkforward` / `walkforward.py`) |
+| `test_walkforward.py` | Offline tests for walk-forward validation + the trailing-stop invalid-percent fix (no keys/network) |
 | `test_atr.py` | Offline tests for the ATR-based stop-loss / take-profit (no keys/network) |
 | `test_dynamic_sizing.py` | Offline tests for dynamic position sizing + the ATR stop-below-zero fix (no keys/network) |
+| `test_portfolio_breaker.py` | Offline tests for the portfolio max-drawdown circuit breaker + the position-size clamp fix (no keys/network) |
 | `strategy.py` | EMA + RSI and RSI + MACD indicators and signals |
 | `market.py` | Public Binance market-data helpers |
 | `config.yaml` | All strategy, risk and account settings |

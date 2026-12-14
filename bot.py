@@ -6,6 +6,7 @@ Usage:
                         [--poll-seconds S]
     python bot.py live [--config config.yaml]
     python bot.py tune [--strategy ema|rsi_macd|both] [--symbol BTCUSDT]
+    python bot.py walkforward [--strategy ema|rsi_macd] [--folds 3]
     python bot.py report --trades backtest_trades.csv
 
 Modes
@@ -35,16 +36,21 @@ from datetime import datetime, timezone
 
 from alerts import AlertSink, build_alert, resolve_alerts
 from backtest import (STRATEGIES, add_dynamic_sizing_arguments,
-                      apply_dynamic_sizing_overrides, compare_backtests,
+                      add_portfolio_breaker_arguments,
+                      apply_dynamic_sizing_overrides,
+                      apply_portfolio_breaker_overrides, compare_backtests,
                       load_config, print_comparison, print_multi_symbol,
                       print_summary, resolve_symbols, run_backtest,
                       run_multi_symbol_backtest)
 from market import DEFAULT_BASE_URL, get_klines, get_price, klines_to_df
 from report import run as report_run
 from strategy import (add_atr, add_indicators, add_signals, atr_exit_levels,
+                      portfolio_breaker_from_config,
                       risk_based_position_fraction, trailing_stop_level)
 from tune import add_tune_arguments
 from tune import run_from_args as tune_run
+from walkforward import add_walkforward_arguments
+from walkforward import run_from_args as walkforward_run
 
 LIVE_CONFIRM_PHRASE = "I UNDERSTAND THE RISK"
 
@@ -62,7 +68,14 @@ class TraderState:
         self.entry_price = 0.0
         self.entry_time = None
         self.fee = float(cfg["risk"].get("fee_pct", 0.1)) / 100.0
-        self.pos_pct = float(cfg["risk"]["position_size_pct"]) / 100.0
+        # Clamp to [0, 100%]: position_size_pct above 100 used to
+        # spend more than the available balance (paper cash went
+        # negative; a live order would exceed the free USDT) —
+        # silent leverage on a long-only spot bot, while dynamic
+        # sizing was already capped at 100% (fixed 2026-12-13;
+        # the backtester clamps the same way).
+        self.pos_pct = min(
+            max(float(cfg["risk"]["position_size_pct"]) / 100.0, 0.0), 1.0)
         self.sl_pct = float(cfg["strategy"]["stop_loss_pct"]) / 100.0
         self.tp_pct = float(cfg["strategy"]["take_profit_pct"]) / 100.0
         self.trailing_pct = float(
@@ -210,7 +223,7 @@ def apply_sell_fill(state, filled, price, min_notional, round_qty):
 # Paper trading (simulated, no real money)
 # --------------------------------------------------------------------------
 def paper_step(state, symbol, price, signal, log_trade, now, alert=None,
-               atr=None):
+               atr=None, breaker_halted=False, force_exit_reason=None):
     """One poll for one symbol: exits first, then entries.
 
     The same state machine the single-symbol paper loop always ran —
@@ -226,6 +239,10 @@ def paper_step(state, symbol, price, signal, log_trade, now, alert=None,
     ``log_trade`` takes (side, symbol, price, qty, reason).
     ``alert`` takes one alert dict (see alerts.build_alert) and is
     called on every entry, exit and halted buy; None disables it.
+    ``breaker_halted`` (portfolio max-drawdown breaker latched)
+    refuses every BUY; ``force_exit_reason`` closes an open
+    position at ``price`` immediately, whatever the signal — the
+    breaker uses it to flatten every symbol when it trips.
     """
     action = "HOLD"
     if state.qty > 0:
@@ -238,7 +255,9 @@ def paper_step(state, symbol, price, signal, log_trade, now, alert=None,
         sl_price = state.stop_level()
         tp_price = state.tp_level()
         exit_reason = None
-        if price <= sl_price:
+        if force_exit_reason is not None:
+            exit_reason = force_exit_reason
+        elif price <= sl_price:
             exit_reason = "stop-loss"
         elif trail is not None and price <= trail:
             exit_reason = "trailing-stop"
@@ -270,7 +289,15 @@ def paper_step(state, symbol, price, signal, log_trade, now, alert=None,
                   f"cash ${state.cash:,.2f}")
             action = f"SELL {exit_reason}"
     elif signal == "BUY":
-        if state.daily_loss_hit():
+        if breaker_halted:
+            print(f"[{now}] {symbol} BUY signal ignored: portfolio "
+                  f"max-drawdown breaker halted.")
+            if alert is not None:
+                alert(build_alert("halt", symbol, mode="paper", side="BUY",
+                                  price=price,
+                                  reason="portfolio-drawdown",
+                                  cash_usdt=state.cash))
+        elif state.daily_loss_hit():
             print(f"[{now}] {symbol} BUY signal ignored: max daily loss "
                   f"reached.")
             if alert is not None:
@@ -332,6 +359,18 @@ def run_paper(cfg, iterations=None, poll_seconds=None, symbols_arg=None,
     strat = cfg["strategy"]
     states = {sym: TraderState(cfg) for sym in symbols}
     sink = resolve_alerts(cfg, alerts_flag)
+    # Portfolio breaker over the COMBINED equity of every paper
+    # symbol (each starts with the full balance, as in the
+    # multi-symbol backtest). Disabled unless
+    # risk.portfolio_breaker.enabled — then a drawdown from peak
+    # combined equity closes every position and halts every
+    # symbol for the rest of the run.
+    breaker = portfolio_breaker_from_config(
+        cfg, sum(s.start_balance for s in states.values()))
+    if breaker.enabled:
+        print(f"[paper] Portfolio breaker on: halt all symbols at "
+              f"{breaker.threshold_pct:g}% drawdown from peak "
+              f"combined equity.")
 
     print(f"[paper] {', '.join(symbols)} {interval} | virtual balance "
           f"${sum(s.start_balance for s in states.values()):,.2f} "
@@ -394,15 +433,45 @@ def run_paper(cfg, iterations=None, poll_seconds=None, symbols_arg=None,
                           f"(retrying in {poll}s)")
                     continue
 
-                action = paper_step(state, symbol, price, signal,
-                                    log_trade, now,
-                                    alert=sink.emit if sink.enabled else None,
-                                    atr=atr_value)
+                action = paper_step(
+                    state, symbol, price, signal, log_trade, now,
+                    alert=sink.emit if sink.enabled else None,
+                    atr=atr_value, breaker_halted=breaker.halted)
                 if action == "HOLD":
                     print(f"[{now}] {symbol} ${price:,.2f} | RSI {rsi:.1f} | "
                           f"signal {signal} | equity "
                           f"${state.equity(price):,.2f} "
                           f"| cash ${state.cash:,.2f} | pos {state.qty:.6f}")
+            # Mark combined equity once per poll round (prices are
+            # fetched symbol by symbol, so this is the round's
+            # closing snapshot). Tripping flattens every symbol at
+            # its last price; the latch then blocks every BUY.
+            if breaker.enabled and len(last_prices) == len(symbols):
+                combined = sum(states[sym].equity(last_prices[sym])
+                               for sym in symbols)
+                if breaker.update(combined):
+                    print(f"[paper] PORTFOLIO BREAKER TRIPPED: "
+                          f"drawdown {breaker.current_drawdown_pct:.2f}% "
+                          f"from peak ${breaker.peak_equity:,.2f} — "
+                          f"closing all positions, halting all symbols.")
+                    if sink.enabled:
+                        sink.emit(build_alert(
+                            "halt", "ALL", mode="paper", side="BUY",
+                            reason="portfolio-drawdown",
+                            cash_usdt=sum(s.cash
+                                          for s in states.values()),
+                            extra={"drawdown_pct": round(
+                                       breaker.current_drawdown_pct, 4),
+                                   "peak_equity_usdt": round(
+                                       breaker.peak_equity, 2),
+                                   "symbols": list(symbols)}))
+                    for sym in symbols:
+                        if states[sym].qty > 0:
+                            paper_step(
+                                states[sym], sym, last_prices[sym],
+                                "HOLD", log_trade, now,
+                                alert=sink.emit if sink.enabled else None,
+                                force_exit_reason="portfolio-breaker")
             if iterations is None or n < iterations:
                 time.sleep(poll)
     except KeyboardInterrupt:
@@ -482,6 +551,14 @@ def run_live(cfg, alerts_flag=None):
     base_url = cfg.get("binance", {}).get("base_url", DEFAULT_BASE_URL)
     strat = cfg["strategy"]
     state = TraderState(cfg)
+    # Portfolio breaker (single live symbol, so its tracked equity
+    # is the portfolio): tripping sells the position and halts new
+    # entries for the rest of the run. Still behind the triple
+    # gate above — the breaker can only ever reduce trading.
+    breaker = portfolio_breaker_from_config(cfg, state.start_balance)
+    if breaker.enabled:
+        print(f"[live] Portfolio breaker on: halt at "
+              f"{breaker.threshold_pct:g}% drawdown from peak equity.")
     sink = resolve_alerts(cfg, alerts_flag)
     if sink.enabled:
         print(f"[live] Trade alerts on: JSON lines to stdout + "
@@ -537,13 +614,29 @@ def run_live(cfg, alerts_flag=None):
                 continue
 
             now = datetime.now(timezone.utc).strftime("%H:%M:%S")
+            if breaker.update(state.equity(price)):
+                print(f"[{now}] PORTFOLIO BREAKER TRIPPED: drawdown "
+                      f"{breaker.current_drawdown_pct:.2f}% from peak "
+                      f"${breaker.peak_equity:,.2f} — closing the "
+                      f"position, halting new entries.")
+                if sink.enabled:
+                    sink.emit(build_alert(
+                        "halt", symbol, mode="live", side="BUY",
+                        price=price, reason="portfolio-drawdown",
+                        cash_usdt=state.cash,
+                        extra={"drawdown_pct": round(
+                                   breaker.current_drawdown_pct, 4),
+                               "peak_equity_usdt": round(
+                                   breaker.peak_equity, 2)}))
             if state.qty > 0:
                 state.peak_price = max(state.peak_price, price)
                 trail = state.trailing_stop()
                 sl_price = state.stop_level()
                 tp_price = state.tp_level()
                 exit_now, reason = False, ""
-                if price <= sl_price:
+                if breaker.halted:
+                    exit_now, reason = True, "portfolio-breaker"
+                elif price <= sl_price:
                     exit_now, reason = True, "stop-loss"
                 elif trail is not None and price <= trail:
                     exit_now, reason = True, "trailing-stop"
@@ -576,7 +669,15 @@ def run_live(cfg, alerts_flag=None):
                             print(f"[{now}] SOLD {filled:.6f} @ ${price:,.2f} "
                                   f"({reason}) | P&L ${pnl:+.2f}")
             elif signal == "BUY":
-                if state.daily_loss_hit():
+                if breaker.halted:
+                    print(f"[{now}] BUY ignored: portfolio max-drawdown "
+                          f"breaker halted.")
+                    if sink.enabled:
+                        sink.emit(build_alert(
+                            "halt", symbol, mode="live", side="BUY",
+                            price=price, reason="portfolio-drawdown",
+                            cash_usdt=state.cash))
+                elif state.daily_loss_hit():
                     print(f"[{now}] BUY ignored: max daily loss reached.")
                     if sink.enabled:
                         sink.emit(build_alert(
@@ -654,6 +755,7 @@ def main():
                              "e.g. 3.0 (implies --atr unless --no-atr is "
                              "given).")
     add_dynamic_sizing_arguments(p_back)
+    add_portfolio_breaker_arguments(p_back)
     p_back.add_argument("--alerts", action=argparse.BooleanOptionalAction,
                         default=None,
                         help="Emit trade alerts (JSON lines to stdout + "
@@ -710,6 +812,12 @@ def main():
              "rank the combinations by backtest return (no keys).")
     add_tune_arguments(p_tune)
 
+    p_wf = sub.add_parser(
+        "walkforward",
+        help="Walk-forward validation: tune on each train window, "
+             "test unchanged on the window that follows (no keys).")
+    add_walkforward_arguments(p_wf)
+
     args = parser.parse_args()
     cfg = load_config(args.config)
 
@@ -724,6 +832,9 @@ def main():
 
     if args.mode == "tune":
         return tune_run(args, cfg)
+
+    if args.mode == "walkforward":
+        return walkforward_run(args, cfg)
 
     if args.mode == "backtest":
         if args.no_trailing_stop:
@@ -750,6 +861,9 @@ def main():
             risk_pct=args.sizing_risk_pct,
             min_position_pct=args.sizing_min_pct,
             max_position_pct=args.sizing_max_pct)
+        cfg = apply_portfolio_breaker_overrides(
+            cfg, enabled=args.portfolio_breaker,
+            max_drawdown_pct=args.portfolio_max_drawdown_pct)
         symbols = resolve_symbols(cfg, args.symbols, args.symbol)
         # Backtests only emit alerts with --alerts (their tables stay
         # clean otherwise); the config switch does not turn them on
