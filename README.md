@@ -6,10 +6,10 @@ with virtual money, and — only if you explicitly enable it — **live trade**
 it with real orders.
 
 Strategy: **EMA fast/slow crossover with an RSI filter** (default),
-the **RSI + MACD** variant, or the **grid** variant — plus
-stop-loss, take-profit, per-trade position sizing and a
-max-daily-loss halt. Run all three on the same data with
-`backtest.py --compare`.
+the **RSI + MACD** variant, the **grid** variant, or the **DCA**
+(dollar-cost averaging) variant — plus stop-loss, take-profit,
+per-trade position sizing and a max-daily-loss halt. Run all four
+on the same data with `backtest.py --compare`.
 
 > ⚠️ **Risk warning — read this first.**
 > Trading cryptocurrency carries a substantial risk of loss and is not
@@ -33,6 +33,14 @@ max-daily-loss halt. Run all three on the same data with
   spacing, 10% of the balance per level — buys each 1% dip below
   the starting price and sells one spacing above it; also covered
   by `--compare` and the multi-symbol backtest
+- **DCA strategy** (`--strategy dca`, backtest-only like the grid):
+  spend a fixed 2% of the starting balance every 24 candles
+  whatever the price, sell the whole stack at +10% over its
+  blended average cost, then start a fresh cycle; no stop-loss —
+  `--dca-interval-candles` / `--dca-amount-pct` /
+  `--dca-take-profit-pct` override `strategy.dca` for one run;
+  also covered by `--compare`, the multi-symbol backtest and the
+  portfolio breaker
 - **Parameter tuning** (`bot.py tune` / `tune.py`): grid-sweep EMA
   windows, RSI thresholds, MACD settings, stop-loss / take-profit
   and trailing-stop parameters over the same real klines and print
@@ -138,7 +146,10 @@ python bot.py backtest --symbols BTCUSDT,ETHUSDT,SOLUSDT
 python backtest.py --symbols ETHUSDT,SOLUSDT --strategy rsi_macd
 # Run the RSI + MACD variant instead of the EMA default:
 python backtest.py --strategy rsi_macd
-# ...or compare both variants on the same fetched klines:
+# DCA variant (fixed-amount scheduled buys; flags override config):
+python backtest.py --strategy dca
+python bot.py backtest --strategy dca --dca-interval-candles 168 --dca-amount-pct 5
+# ...or compare all variants on the same fetched klines:
 python backtest.py --compare
 python bot.py backtest --compare
 # --compare also works per symbol with --symbols:
@@ -607,6 +618,57 @@ exits' below-zero guard. Covered, with walk-forward, by the new
 `test_walkforward.py` — 35 checks. The full suite is 309 checks
 across 10 test files, all passing.)
 
+### DCA strategy — first backtest (2026-12-15)
+
+`python bot.py backtest --compare --symbols BTCUSDT,ETHUSDT,SOLUSDT`,
+real 1h klines from `data-api.binance.vision`, 3 Nov 12:00 → 15 Dec
+02:00 UTC, 999 closed candles per symbol, $1,000 per symbol, 0.1%
+taker fee. DCA defaults: buy $20 (2% of the starting balance) on
+the first candle and every 24 candles after, sell the stack at
++10% over its blended average cost. EMA drops its 28-candle
+warm-up, so its period starts 4 Nov 16:00 (971 candles).
+
+| Metric | BTCUSDT | ETHUSDT | SOLUSDT | TOTAL |
+|---|---:|---:|---:|---:|
+| **DCA — final balance** | **$798.19 (−20.18%)** | **$830.06 (−16.99%)** | **$812.44 (−18.76%)** | **$2,440.69 (−18.64%)** |
+| DCA — buy & hold | −41.56% | −39.47% | −40.55% | −40.53% (mean) |
+| DCA — buys / cycles | 42 / 1 | 42 / 1 | 42 / 1 | 126 / 3 |
+| DCA — win rate / max DD | 0.0% / −23.39% | 0.0% / −19.77% | 0.0% / −18.96% | 0.0% / −23.39% (worst) |
+| **EMA — final balance** | **$991.94 (−0.81%)** | **$993.26 (−0.67%)** | **$996.25 (−0.38%)** | **$2,981.45 (−0.62%)** |
+| EMA — buy & hold | −43.82% | −43.25% | −42.76% | −43.28% (mean) |
+| EMA — trades | 11 (2 wins / 9 losses) | 10 (4 / 6) | 11 (4 / 7) | 32 (10 / 22) |
+| EMA — win rate / max DD | 18.2% / −1.30% | 40.0% / −0.97% | 36.4% / −0.71% | 31.3% / −1.30% (worst) |
+
+**Read this plainly: on this window DCA is the worst variant in
+the repo — −18.64% total, a hair behind even the grid's −18.52%
+on the same klines, against EMA's −0.62%.** The take-profit never
+fired on any symbol: 42 buys deployed $840 of each $1,000 into a
+market that fell ~40% and never recovered 10% over the blended
+cost, so every stack closed at the end underwater (win rate 0%).
+That is DCA working exactly as designed — it averages into
+whatever the market does, with no stop-loss to cut it — and this
+window is the regime that punishes it. It still lost less than
+buy & hold (−40.53% mean) only because $160 per symbol never got
+deployed and the later buys were cheaper than the first. A
+weekly schedule (`--dca-interval-candles 168 --dca-amount-pct 5`,
+6 buys) lost less on BTC (−8.42%) purely by deploying less
+capital ($300 vs $840) — exposure, not edge. Defaults are
+**unchanged** (EMA stays the default strategy; DCA is
+backtest-only, like the grid). Nothing here justifies live
+trading — least of all DCA into a downtrend.
+
+(Also in this update: a fix in `strategy.grid_levels` — invalid
+grid inputs used to produce nonsense levels instead of failing:
+a negative `spacing_pct` put buy levels above the anchor with
+sell levels below them (every lot a guaranteed loss), zero
+spacing stacked all levels on the anchor (fee churn), a spacing
+with `(levels // 2) * spacing_pct >= 100` pushed the deepest buy
+levels to zero/negative prices, and `levels < 2` silently gave
+no levels at all. All now raise `ValueError` naming the bad
+value; valid grids are unchanged. Covered, with the DCA
+strategy, by the new `test_dca.py` — 41 checks. The full suite
+is 350 checks across 11 test files, all passing.)
+
 ### Parameter tuning
 
 ```bash
@@ -885,6 +947,10 @@ IP whitelist if your IP is static. The bot never prints or logs your keys.
 | `strategy.grid.levels` | `10` | Total grid levels: `levels // 2` buy levels below the anchor price (the first candle's close), spaced `spacing_pct` apart |
 | `strategy.grid.spacing_pct` | `1.0` | Distance between adjacent grid levels, in percent; each filled level sells one spacing above its buy level |
 | `strategy.grid.capital_per_grid_pct` | `10.0` | % of the starting balance deployed per filled grid level |
+| `strategy.dca.interval_candles` | `24` | Buy on the first candle, then every N candles (24 = daily on 1h) |
+| `strategy.dca.amount_pct` | `2.0` | % of the starting balance spent per DCA buy (fixed dollar amount; the last buy spends whatever cash remains) |
+| `strategy.dca.take_profit_pct` | `10.0` | Sell the whole stack this % above its blended average cost; `0` disables it (accumulate only) |
+| `strategy.dca.max_buys_per_cycle` | `0` | Cap on buys per DCA cycle; `0` = no cap |
 | `strategy.stop_loss_pct` | `2.0` | Exit at −2% from entry |
 | `strategy.take_profit_pct` | `4.0` | Exit at +4% from entry |
 | `strategy.trailing_stop_pct` | `1.0` | Trailing stop distance below the peak since entry; `0` disables it |
@@ -947,6 +1013,25 @@ IP whitelist if your IP is static. The bot never prints or logs your keys.
   halt still applies to new grid buys, and the 0.1% fee applies on
   both sides — so a round trip nets `spacing_pct` minus 0.2% in
   fees, and a spacing below 0.2% loses money on every round trip.
+
+### DCA (`--strategy dca`)
+
+- **Buy** a fixed amount (`amount_pct` of the starting balance)
+  on the first candle and then every `interval_candles` candles,
+  at that candle's close, whatever the price. Buys blend into one
+  stack; its average cost is total spent / total qty, fees
+  included. When the cash left is less than the fixed amount the
+  remainder is spent instead of skipping the buy.
+- **Sell** the whole stack when a candle's high reaches
+  `take_profit_pct` above that average cost (at the level, like
+  the grid's sell levels); the next scheduled buy — including
+  one on that same candle — starts a fresh cycle.
+  `take_profit_pct: 0` disables the exit (pure accumulation).
+- **No stop-loss / trailing stop**: in a falling market the buys
+  keep coming until the cash runs out or `max_buys_per_cycle`
+  caps the cycle. The max-daily-loss halt and the portfolio
+  breaker still apply to new buys. Backtest-only, like the grid —
+  paper/live still run the EMA strategy.
 
 Both signal variants share the same risk controls:
 

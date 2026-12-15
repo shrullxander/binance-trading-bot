@@ -35,9 +35,10 @@ import time
 from datetime import datetime, timezone
 
 from alerts import AlertSink, build_alert, resolve_alerts
-from backtest import (STRATEGIES, add_dynamic_sizing_arguments,
+from backtest import (STRATEGIES, add_dca_arguments,
+                      add_dynamic_sizing_arguments,
                       add_portfolio_breaker_arguments,
-                      apply_dynamic_sizing_overrides,
+                      apply_dca_overrides, apply_dynamic_sizing_overrides,
                       apply_portfolio_breaker_overrides, compare_backtests,
                       load_config, print_comparison, print_multi_symbol,
                       print_summary, resolve_symbols, run_backtest,
@@ -756,6 +757,7 @@ def main():
                              "given).")
     add_dynamic_sizing_arguments(p_back)
     add_portfolio_breaker_arguments(p_back)
+    add_dca_arguments(p_back)
     p_back.add_argument("--alerts", action=argparse.BooleanOptionalAction,
                         default=None,
                         help="Emit trade alerts (JSON lines to stdout + "
@@ -864,6 +866,10 @@ def main():
         cfg = apply_portfolio_breaker_overrides(
             cfg, enabled=args.portfolio_breaker,
             max_drawdown_pct=args.portfolio_max_drawdown_pct)
+        cfg = apply_dca_overrides(
+            cfg, interval_candles=args.dca_interval_candles,
+            amount_pct=args.dca_amount_pct,
+            take_profit_pct=args.dca_take_profit_pct)
         symbols = resolve_symbols(cfg, args.symbols, args.symbol)
         # Backtests only emit alerts with --alerts (their tables stay
         # clean otherwise); the config switch does not turn them on

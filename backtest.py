@@ -1,19 +1,20 @@
-"""Backtester for the EMA-crossover + RSI, RSI + MACD and grid
-strategies.
+"""Backtester for the EMA-crossover + RSI, RSI + MACD, grid and
+DCA strategies.
 
 Fetches historical klines from Binance's PUBLIC market-data endpoint
 (no API keys needed) and simulates the strategy candle by candle,
 including taker fees, stop-loss / take-profit / trailing-stop exits
-and a max-daily-loss halt. The grid strategy runs its own engine
-(run_grid_backtest): it holds one lot per grid level instead of a
-single position, so it does not go through the signal-based loop
-below.
+and a max-daily-loss halt. The grid and DCA strategies run their
+own engines (run_grid_backtest / run_dca_backtest): the grid holds
+one lot per grid level and DCA holds one blended stack built by
+scheduled buys, instead of a single signal position, so neither
+goes through the signal-based loop below.
 
 Run standalone:
     python backtest.py [--config config.yaml] [--symbol BTCUSDT]
                        [--symbols BTCUSDT,ETHUSDT,SOLUSDT]
                        [--interval 1h] [--limit 1000]
-                       [--strategy ema|rsi_macd] [--compare]
+                       [--strategy ema|rsi_macd|grid|dca] [--compare]
                        [--no-trailing-stop] [--atr] [--dynamic-sizing]
                        [--portfolio-breaker] [--alerts]
 
@@ -30,7 +31,11 @@ defaults to config.yaml's `symbols` list when given there. A single
 side-by-side table, so the comparison is apples-to-apples: same data,
 same fees, same position sizing — only the entry/exit logic differs.
 (The grid has no stop-loss / take-profit / trailing stop of its own;
-its exits are its sell levels and the close-at-end.)
+its exits are its sell levels and the close-at-end. DCA likewise has
+no stop-loss / trailing stop; its exits are the take-profit over the
+blended average cost and the close-at-end. --dca-interval-candles /
+--dca-amount-pct / --dca-take-profit-pct override strategy.dca for
+one run, mirroring the --atr flags.)
 --no-trailing-stop disables the trailing stop for that run (same as
 setting strategy.trailing_stop_pct: 0 in config.yaml), so the default
 strategy can be compared with and without it on identical data.
@@ -68,10 +73,14 @@ from market import (DEFAULT_BASE_URL, drop_forming_candle, get_klines,
                     klines_to_df)
 from strategy import (add_atr, add_indicators, add_rsi_macd_indicators,
                       add_rsi_macd_signals, add_signals, atr_exit_levels,
-                      grid_levels, portfolio_breaker_from_config,
+                      dca_params, dca_take_profit_level, grid_levels,
+                      portfolio_breaker_from_config,
                       risk_based_position_fraction, trailing_stop_level)
 
-STRATEGIES = ("ema", "rsi_macd", "grid")
+STRATEGIES = ("ema", "rsi_macd", "grid", "dca")
+# Strategies with their own engine (no signals, no ATR exits, no
+# dynamic sizing, no trailing stop): the grid and DCA.
+_ENGINE_STRATEGIES = ("grid", "dca")
 
 
 def _apply_strategy(df, cfg, strategy_name):
@@ -96,19 +105,20 @@ def _apply_strategy(df, cfg, strategy_name):
                             strat["rsi_period"])
         df = add_signals(df, strat["rsi_overbought"])
         warmup = max(strat["ema_slow"], strat["rsi_period"]) + 2
-    elif strategy_name == "grid":
+    elif strategy_name in _ENGINE_STRATEGIES:
         # No indicators and no signals: the grid is anchored at the
-        # first candle's close (see run_grid_backtest), so nothing
-        # is dropped. _apply_strategy only validates the name here;
-        # run_backtest dispatches to the grid engine below.
+        # first candle's close and DCA buys on a candle schedule
+        # (see run_grid_backtest / run_dca_backtest), so nothing is
+        # dropped. _apply_strategy only validates the name here;
+        # run_backtest dispatches to the strategy's engine below.
         warmup = 0
     else:
         raise ValueError(f"unknown strategy {strategy_name!r} "
                          f"(expected one of {STRATEGIES})")
     if strategy_name in ("ema", "rsi_macd"):
         # ATR exits and dynamic sizing both need the ATR column
-        # (and its warm-up) on the signal strategies; the grid has
-        # neither (its levels deploy a fixed capital per grid).
+        # (and its warm-up) on the signal strategies; the grid and
+        # DCA have neither (fixed capital per level / per buy).
         atr_cfg = strat.get("atr", {}) or {}
         sizing_cfg = (cfg.get("risk", {}) or {}).get(
             "dynamic_sizing", {}) or {}
@@ -364,6 +374,199 @@ def run_grid_backtest(cfg, symbol, interval, df, alert=None):
     return summary, pd.DataFrame(trades)
 
 
+def run_dca_backtest(cfg, symbol, interval, df, alert=None):
+    """DCA backtest: fixed-amount buys on a candle schedule.
+
+    Spends ``amount_pct`` of the STARTING balance (a fixed dollar
+    amount, the classic DCA budget) on the first candle and then
+    every ``interval_candles`` candles, at that candle's close,
+    whatever the price — no indicators, no signals. Buys blend
+    into one stack: total qty and total spent (fee-inclusive, so
+    the blended average cost is spent / qty). When a candle's high
+    reaches ``take_profit_pct`` above that average cost the whole
+    stack sells at the take-profit level (limit-order semantics,
+    like the grid's sell levels; 0 disables it) and the next
+    scheduled buy starts a fresh cycle. The take-profit is
+    checked before the scheduled buy within a candle, so a stack
+    sold on a candle can start re-accumulating on that same
+    candle, but a buy never sells on its own candle.
+
+    There is no stop-loss and no trailing stop: in a market that
+    falls and stays down the buys keep coming — that is the
+    strategy, and its risk. The shared controls still apply: the
+    taker fee on both sides, the max-daily-loss halt on new buys,
+    the portfolio breaker (tripping closes the stack at the close
+    and latches), and ``max_buys_per_cycle`` caps how many buys
+    one cycle may make (0 = no cap). When the cash left is less
+    than the fixed amount, the remainder is spent instead of
+    skipping the buy — the budget is deployed, not stranded — and
+    once the cash is gone no further buy opens. Returns the same
+    (summary, trades) shape as run_backtest, plus the DCA
+    parameters and buy/cycle counts; one trade row per closed
+    cycle, entry_price the blended average cost.
+    """
+    strat = cfg["strategy"]
+    risk = cfg["risk"]
+    interval_candles, amount_pct, take_profit_pct, max_buys = \
+        dca_params(cfg)
+    start_balance = float(cfg["account"]["starting_balance_usdt"])
+    fee = float(risk.get("fee_pct", 0.1)) / 100.0
+    max_daily_loss = float(risk["max_daily_loss_pct"]) / 100.0 * start_balance
+    amount = start_balance * amount_pct / 100.0
+
+    if len(df) < 1:
+        raise ValueError(
+            f"not enough candles for {symbol}: no candles fetched, "
+            f"but the dca strategy needs at least 1 to schedule "
+            f"its first buy on")
+
+    cash = start_balance
+    breaker = portfolio_breaker_from_config(cfg, start_balance)
+    qty = 0.0          # units in the current stack
+    spent = 0.0        # fee-inclusive USDT spent on the stack
+    buys_in_cycle = 0
+    cycle_start = None
+    total_buys = 0
+    trades = []
+    equity_curve = []
+    daily_pnl = {}
+
+    def day_key(ts):
+        return ts.date().isoformat()
+
+    def close_stack(ts, exit_price, reason):
+        nonlocal cash, qty, spent, buys_in_cycle, cycle_start
+        proceeds = qty * exit_price * (1 - fee)
+        pnl = proceeds - spent
+        cash += proceeds
+        trades.append({
+            "entry_time": cycle_start.isoformat(),
+            "exit_time": ts.isoformat(),
+            "exit_price": round(exit_price, 2),
+            "entry_price": round(spent / qty, 2),
+            "qty": round(qty, 6),
+            "pnl_usdt": round(pnl, 2), "reason": reason,
+        })
+        if alert is not None:
+            alert(build_alert("exit", symbol, mode="backtest",
+                              side="SELL", price=exit_price, qty=qty,
+                              reason=reason, pnl_usdt=pnl,
+                              cash_usdt=cash, timestamp=ts))
+        daily_pnl[day_key(ts)] = daily_pnl.get(day_key(ts), 0.0) + pnl
+        qty, spent, buys_in_cycle, cycle_start = 0.0, 0.0, 0, None
+
+    for idx, (ts, row) in enumerate(df.iterrows()):
+        price = float(row["close"])
+        high = float(row["high"])
+
+        # Take-profit first (see docstring): the whole stack sells
+        # when the candle's high reaches the level over the blended
+        # average cost.
+        if qty > 0:
+            tp_level = dca_take_profit_level(spent / qty,
+                                             take_profit_pct)
+            if tp_level is not None and high >= tp_level:
+                close_stack(ts, tp_level, "dca-take-profit")
+
+        # Portfolio breaker: mark equity after any take-profit
+        # above, before any buy below. Tripping closes the stack
+        # at the close and latches — no later buy opens.
+        if breaker.update(cash + qty * price, ts):
+            if alert is not None:
+                alert(build_alert(
+                    "halt", symbol, mode="backtest", side="BUY",
+                    price=price, reason="portfolio-drawdown",
+                    cash_usdt=cash, timestamp=ts,
+                    extra={"drawdown_pct": round(
+                               breaker.current_drawdown_pct, 4),
+                           "peak_equity_usdt": round(
+                               breaker.peak_equity, 2)}))
+            if qty > 0:
+                close_stack(ts, price, "portfolio-breaker")
+
+        # Scheduled buy: first candle, then every interval_candles.
+        if idx % interval_candles == 0:
+            halted = daily_pnl.get(day_key(ts), 0.0) <= -max_daily_loss
+            capped = max_buys > 0 and buys_in_cycle >= max_buys
+            if breaker.halted or halted:
+                if alert is not None:
+                    alert(build_alert(
+                        "halt", symbol, mode="backtest", side="BUY",
+                        price=price,
+                        reason=("portfolio-drawdown" if breaker.halted
+                                else "max-daily-loss"),
+                        cash_usdt=cash, timestamp=ts))
+            elif not capped and cash > 0 and price > 0:
+                spend = min(amount, cash)
+                buy_qty = spend / (price * (1 + fee))
+                cash -= spend
+                if qty == 0:
+                    cycle_start = ts
+                qty += buy_qty
+                spent += spend
+                buys_in_cycle += 1
+                total_buys += 1
+                if alert is not None:
+                    alert(build_alert("entry", symbol, mode="backtest",
+                                      side="BUY", price=price,
+                                      qty=buy_qty, reason="dca-buy",
+                                      cash_usdt=cash, timestamp=ts))
+
+        equity_curve.append(cash + qty * price)
+
+    if qty > 0:
+        close_stack(df.index[-1], float(df["close"].iloc[-1]),
+                    "close-at-end")
+    equity_curve.append(cash)
+
+    closed = trades
+    wins = [t for t in closed if t["pnl_usdt"] > 0]
+    losses = [t for t in closed if t["pnl_usdt"] <= 0]
+    equity = pd.Series(equity_curve)
+    peak = equity.cummax()
+    max_dd = float(((equity - peak) / peak.replace(0, float("nan"))).min() * 100.0)
+    first_close = float(df["close"].iloc[0])
+    last_close = float(df["close"].iloc[-1])
+    buy_hold = (last_close / first_close - 1.0) * 100.0
+
+    summary = {
+        "strategy": "dca",
+        "symbol": symbol,
+        "interval": interval,
+        "candles": int(len(df)),
+        "period_start": df.index[0].isoformat(),
+        "period_end": df.index[-1].isoformat(),
+        # DCA uses no trailing stop; keys kept for print_summary.
+        "trailing_stop_pct": 0.0,
+        "trailing_activation_pct": float(
+            strat.get("trailing_activation_pct", 2.0)),
+        "dca_interval_candles": interval_candles,
+        "dca_amount_pct": amount_pct,
+        "dca_amount_usdt": round(amount, 2),
+        "dca_take_profit_pct": take_profit_pct,
+        "dca_max_buys_per_cycle": max_buys,
+        "dca_buys": total_buys,
+        "dca_cycles": len(closed),
+        # DCA sizes by amount_pct, never dynamically.
+        "dynamic_sizing_enabled": False,
+        "sizing_risk_pct": 0.0,
+        "sizing_min_position_pct": 0.0,
+        "sizing_max_position_pct": 0.0,
+        **breaker.summary_fields(),
+        "starting_balance_usdt": start_balance,
+        "final_balance_usdt": round(cash, 2),
+        "total_return_pct": round((cash / start_balance - 1.0) * 100.0, 2),
+        "buy_and_hold_pct": round(buy_hold, 2),
+        "trades": len(closed),
+        "wins": len(wins),
+        "losses": len(losses),
+        "win_rate_pct": round(100.0 * len(wins) / len(closed), 2) if closed else 0.0,
+        "max_drawdown_pct": round(max_dd, 2) if pd.notna(max_dd) else 0.0,
+        "total_pnl_usdt": round(cash - start_balance, 2),
+    }
+    return summary, pd.DataFrame(trades)
+
+
 def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None,
                  strategy_name="ema", df=None, alert=None):
     """Run the backtest. Returns (summary dict, trades DataFrame).
@@ -431,7 +634,7 @@ def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None,
             raise ValueError(
                 f"not enough candles for {symbol}: no candles fetched, "
                 f"but the {strategy_name} strategy needs at least 1 "
-                f"to anchor on (fetch more with --limit, or use a "
+                f"to start on (fetch more with --limit, or use a "
                 f"symbol with more history)")
         raise ValueError(
             f"not enough candles for {symbol}: {len(df)} fetched, but the "
@@ -443,6 +646,10 @@ def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None,
         # The grid holds one lot per level, not a single position,
         # so it runs its own engine on the same (warm-up-free) frame.
         return run_grid_backtest(cfg, symbol, interval, df, alert=alert)
+    if strategy_name == "dca":
+        # DCA holds one blended stack built by scheduled buys, so
+        # it likewise runs its own engine.
+        return run_dca_backtest(cfg, symbol, interval, df, alert=alert)
 
     cash = start_balance
     qty = 0.0
@@ -716,6 +923,15 @@ def print_summary(summary):
     else:
         print("ATR stops:       off (fixed stop-loss / take-profit)")
     print(f"Dynamic sizing:  {_sizing_line(summary)}")
+    if summary.get("strategy") == "dca":
+        tp = summary.get("dca_take_profit_pct", 0.0)
+        print(f"DCA:             buy ${summary.get('dca_amount_usdt'):,.2f} "
+              f"({summary.get('dca_amount_pct'):g}% of starting balance) "
+              f"every {summary.get('dca_interval_candles')} candles, "
+              + (f"sell stack at +{tp:g}% over average cost"
+                 if tp > 0 else "no take-profit (accumulate only)")
+              + f" — {summary.get('dca_buys')} buys, "
+                f"{summary.get('dca_cycles')} cycle(s)")
     print(f"Portfolio breaker: {_breaker_line(summary)}")
     print(f"Starting balance:  ${summary['starting_balance_usdt']:,.2f}")
     print(f"Final balance:     ${summary['final_balance_usdt']:,.2f}")
@@ -761,8 +977,8 @@ def print_comparison(results):
           f"{first['interval']} =====")
     print("Same fetched klines for every variant; each variant drops "
           "its own warm-up candles, so periods differ by a few "
-          "candles (the grid drops none — it anchors at the first "
-          "candle).")
+          "candles (the grid and DCA drop none — the grid anchors "
+          "at the first candle, DCA buys from it).")
     trail = first.get("trailing_stop_pct", 0.0)
     act = first.get("trailing_activation_pct", 0.0)
     print("Trailing stop: "
@@ -949,7 +1165,7 @@ def _run_joint_portfolio_backtest(cfg, symbols, interval, limit, base_url,
     atr_tp_mult = float(atr_cfg.get("take_profit_mult", 3.0))
     sizing_cfg = risk.get("dynamic_sizing", {}) or {}
     sizing_enabled = bool(sizing_cfg.get("enabled", False)) \
-        and strategy_name != "grid"
+        and strategy_name not in _ENGINE_STRATEGIES
     sizing_risk_pct = float(sizing_cfg.get("risk_pct", 0.2))
     sizing_min_pct = float(sizing_cfg.get("min_position_pct", 2.0))
     sizing_max_pct = float(sizing_cfg.get("max_position_pct", 25.0))
@@ -959,6 +1175,9 @@ def _run_joint_portfolio_backtest(cfg, symbols, interval, limit, base_url,
     grid_levels_n = int(grid_cfg.get("levels", 10))
     grid_spacing = float(grid_cfg.get("spacing_pct", 1.0))
     grid_capital_pct = float(grid_cfg.get("capital_per_grid_pct", 10.0))
+    (dca_interval, dca_amount_pct, dca_tp_pct,
+     dca_max_buys) = dca_params(cfg)
+    dca_amount = start_balance * dca_amount_pct / 100.0
 
     states = {}
     all_ts = set()
@@ -985,6 +1204,9 @@ def _run_joint_portfolio_backtest(cfg, symbols, interval, limit, base_url,
             "entry_time": None, "trades": [], "equity_curve": [],
             "daily_pnl": {}, "last_price": None, "slots": None,
             "buy_levels": None,
+            # DCA stack state (unused by the other strategies).
+            "spent": 0.0, "buys_in_cycle": 0, "cycle_start": None,
+            "total_buys": 0, "candle_idx": 0,
         }
         if strategy_name == "grid":
             anchor = float(df["close"].iloc[0])
@@ -1053,6 +1275,28 @@ def _run_joint_portfolio_backtest(cfg, symbols, interval, limit, base_url,
         state["daily_pnl"][day_key(ts)] = state["daily_pnl"].get(
             day_key(ts), 0.0) + pnl
 
+    def close_dca_stack(symbol, state, ts, price, reason):
+        proceeds = state["qty"] * price * (1 - fee)
+        pnl = proceeds - state["spent"]
+        state["cash"] += proceeds
+        state["trades"].append({
+            "entry_time": state["cycle_start"].isoformat(),
+            "exit_time": ts.isoformat(), "exit_price": round(price, 2),
+            "entry_price": round(state["spent"] / state["qty"], 2),
+            "qty": round(state["qty"], 6),
+            "pnl_usdt": round(pnl, 2), "reason": reason})
+        if alert is not None:
+            alert(build_alert("exit", symbol, mode="backtest",
+                              side="SELL", price=price, qty=state["qty"],
+                              reason=reason, pnl_usdt=pnl,
+                              cash_usdt=state["cash"], timestamp=ts))
+        state["daily_pnl"][day_key(ts)] = state["daily_pnl"].get(
+            day_key(ts), 0.0) + pnl
+        state["qty"] = 0.0
+        state["spent"] = 0.0
+        state["buys_in_cycle"] = 0
+        state["cycle_start"] = None
+
     for ts in sorted(all_ts):
         present = {}
         for symbol in symbols:
@@ -1072,6 +1316,13 @@ def _run_joint_portfolio_backtest(cfg, symbols, interval, limit, base_url,
                         close_grid_lot(symbol, state, ts, slot["sell"],
                                        slot, "grid-sell")
                         state["slots"][i] = None
+            elif strategy_name == "dca" and state["qty"] > 0:
+                tp_level = dca_take_profit_level(
+                    state["spent"] / state["qty"], dca_tp_pct)
+                if tp_level is not None \
+                        and float(row["high"]) >= tp_level:
+                    close_dca_stack(symbol, state, ts, tp_level,
+                                    "dca-take-profit")
             elif state["qty"] > 0:
                 state["peak_price"] = max(state["peak_price"],
                                           float(row["high"]))
@@ -1127,6 +1378,9 @@ def _run_joint_portfolio_backtest(cfg, symbols, interval, limit, base_url,
                             close_grid_lot(symbol, state, ts, price,
                                            slot, "portfolio-breaker")
                             state["slots"][i] = None
+                elif strategy_name == "dca" and state["qty"] > 0:
+                    close_dca_stack(symbol, state, ts, price,
+                                    "portfolio-breaker")
                 elif state["qty"] > 0:
                     close_signal_position(symbol, state, ts, price,
                                           "portfolio-breaker")
@@ -1169,6 +1423,37 @@ def _run_joint_portfolio_backtest(cfg, symbols, interval, limit, base_url,
                             price=buy_level, qty=buy_qty,
                             reason="grid-buy", cash_usdt=state["cash"],
                             timestamp=ts))
+            elif strategy_name == "dca":
+                if state["candle_idx"] % dca_interval == 0:
+                    halted_day = state["daily_pnl"].get(
+                        day_key(ts), 0.0) <= -max_daily_loss
+                    capped = (dca_max_buys > 0
+                              and state["buys_in_cycle"] >= dca_max_buys)
+                    if breaker.halted or halted_day:
+                        if alert is not None:
+                            alert(build_alert(
+                                "halt", symbol, mode="backtest",
+                                side="BUY", price=price,
+                                reason=("portfolio-drawdown"
+                                        if breaker.halted
+                                        else "max-daily-loss"),
+                                cash_usdt=state["cash"], timestamp=ts))
+                    elif not capped and state["cash"] > 0 and price > 0:
+                        spend = min(dca_amount, state["cash"])
+                        buy_qty = spend / (price * (1 + fee))
+                        state["cash"] -= spend
+                        if state["qty"] == 0:
+                            state["cycle_start"] = ts
+                        state["qty"] += buy_qty
+                        state["spent"] += spend
+                        state["buys_in_cycle"] += 1
+                        state["total_buys"] += 1
+                        if alert is not None:
+                            alert(build_alert(
+                                "entry", symbol, mode="backtest",
+                                side="BUY", price=price, qty=buy_qty,
+                                reason="dca-buy",
+                                cash_usdt=state["cash"], timestamp=ts))
             elif state["qty"] == 0 and row["signal"] == "BUY":
                 halted_day = state["daily_pnl"].get(
                     day_key(ts), 0.0) <= -max_daily_loss
@@ -1211,6 +1496,8 @@ def _run_joint_portfolio_backtest(cfg, symbols, interval, limit, base_url,
                             price=price, qty=buy_qty, reason="signal",
                             cash_usdt=state["cash"], timestamp=ts))
 
+        for symbol in present:
+            states[symbol]["candle_idx"] += 1
         for symbol in symbols:
             states[symbol]["equity_curve"].append(
                 equity_of(states[symbol]))
@@ -1230,6 +1517,9 @@ def _run_joint_portfolio_backtest(cfg, symbols, interval, limit, base_url,
                     close_grid_lot(symbol, state, last_ts, last_price,
                                    slot, "close-at-end")
                     state["slots"][i] = None
+        elif strategy_name == "dca" and state["qty"] > 0:
+            close_dca_stack(symbol, state, last_ts, last_price,
+                            "close-at-end")
         elif state["qty"] > 0:
             close_signal_position(symbol, state, last_ts, last_price,
                                   "close-at-end")
@@ -1249,20 +1539,25 @@ def _run_joint_portfolio_backtest(cfg, symbols, interval, limit, base_url,
             "candles": int(len(df)),
             "period_start": df.index[0].isoformat(),
             "period_end": df.index[-1].isoformat(),
-            "trailing_stop_pct": (0.0 if strategy_name == "grid"
-                                  else trailing_pct),
+            "trailing_stop_pct": (
+                0.0 if strategy_name in _ENGINE_STRATEGIES
+                else trailing_pct),
             "trailing_activation_pct": activation_pct,
-            "atr_enabled": atr_enabled and strategy_name != "grid",
+            "atr_enabled": atr_enabled
+            and strategy_name not in _ENGINE_STRATEGIES,
             "atr_period": atr_period,
             "atr_stop_mult": atr_sl_mult,
             "atr_take_profit_mult": atr_tp_mult,
             "dynamic_sizing_enabled": sizing_enabled,
             "sizing_risk_pct": (sizing_risk_pct
-                                if strategy_name != "grid" else 0.0),
+                                if strategy_name
+                                not in _ENGINE_STRATEGIES else 0.0),
             "sizing_min_position_pct": (
-                sizing_min_pct if strategy_name != "grid" else 0.0),
+                sizing_min_pct
+                if strategy_name not in _ENGINE_STRATEGIES else 0.0),
             "sizing_max_position_pct": (
-                sizing_max_pct if strategy_name != "grid" else 0.0),
+                sizing_max_pct
+                if strategy_name not in _ENGINE_STRATEGIES else 0.0),
             **breaker.summary_fields(),
             "starting_balance_usdt": start_balance,
             "final_balance_usdt": round(state["cash"], 2),
@@ -1285,6 +1580,16 @@ def _run_joint_portfolio_backtest(cfg, symbols, interval, limit, base_url,
                 "grid_spacing_pct": grid_spacing,
                 "grid_capital_per_grid_pct": grid_capital_pct,
                 "grid_anchor_price": round(state["anchor"], 2),
+            })
+        if strategy_name == "dca":
+            summary.update({
+                "dca_interval_candles": dca_interval,
+                "dca_amount_pct": dca_amount_pct,
+                "dca_amount_usdt": round(dca_amount, 2),
+                "dca_take_profit_pct": dca_tp_pct,
+                "dca_max_buys_per_cycle": dca_max_buys,
+                "dca_buys": state["total_buys"],
+                "dca_cycles": len(closed),
             })
         results.append((summary, pd.DataFrame(closed)))
 
@@ -1511,9 +1816,51 @@ def add_portfolio_breaker_arguments(parser):
     return parser
 
 
+def apply_dca_overrides(cfg, interval_candles=None, amount_pct=None,
+                        take_profit_pct=None):
+    """Apply --dca-* CLI overrides; return the config to use.
+
+    The input config is never mutated: overrides land on a deep
+    copy. Shared by backtest.py and bot.py backtest. Values are
+    validated by strategy.dca_params when the DCA engine runs, so
+    a bad flag fails with the same message as a bad config value.
+    """
+    if (interval_candles is None and amount_pct is None
+            and take_profit_pct is None):
+        return cfg
+    cfg = copy.deepcopy(cfg)
+    dca_cfg = cfg.setdefault("strategy", {}).setdefault("dca", {})
+    if interval_candles is not None:
+        dca_cfg["interval_candles"] = interval_candles
+    if amount_pct is not None:
+        dca_cfg["amount_pct"] = amount_pct
+    if take_profit_pct is not None:
+        dca_cfg["take_profit_pct"] = take_profit_pct
+    return cfg
+
+
+def add_dca_arguments(parser):
+    """Shared --dca-* flags for backtest.py / bot.py."""
+    parser.add_argument("--dca-interval-candles", type=int, default=None,
+                        help="DCA: buy every N candles, e.g. 24 "
+                             "(overrides strategy.dca.interval_candles; "
+                             "only affects --strategy dca / --compare).")
+    parser.add_argument("--dca-amount-pct", type=float, default=None,
+                        help="DCA: %% of the starting balance spent "
+                             "per buy, e.g. 2.0 (overrides "
+                             "strategy.dca.amount_pct).")
+    parser.add_argument("--dca-take-profit-pct", type=float, default=None,
+                        help="DCA: sell the stack this %% above its "
+                             "blended average cost, e.g. 10.0; 0 "
+                             "disables it (overrides "
+                             "strategy.dca.take_profit_pct).")
+    return parser
+
+
 def main():
     parser = argparse.ArgumentParser(
-        description="Backtest the EMA+RSI, RSI+MACD and grid strategies.")
+        description="Backtest the EMA+RSI, RSI+MACD, grid and DCA "
+                    "strategies.")
     parser.add_argument("--config", default="config.yaml")
     parser.add_argument("--symbol", default=None,
                         help="Single symbol (default: config symbol).")
@@ -1546,6 +1893,7 @@ def main():
                              "given).")
     add_dynamic_sizing_arguments(parser)
     add_portfolio_breaker_arguments(parser)
+    add_dca_arguments(parser)
     parser.add_argument("--alerts", action=argparse.BooleanOptionalAction,
                         default=None,
                         help="Emit trade alerts (JSON lines to stdout + "
@@ -1587,6 +1935,10 @@ def main():
     cfg = apply_portfolio_breaker_overrides(
         cfg, enabled=args.portfolio_breaker,
         max_drawdown_pct=args.portfolio_max_drawdown_pct)
+    cfg = apply_dca_overrides(
+        cfg, interval_candles=args.dca_interval_candles,
+        amount_pct=args.dca_amount_pct,
+        take_profit_pct=args.dca_take_profit_pct)
     symbols = resolve_symbols(cfg, args.symbols, args.symbol)
     # Backtests only emit alerts with --alerts (their tables stay clean
     # otherwise); the config switch does not turn them on here.

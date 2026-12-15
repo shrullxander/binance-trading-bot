@@ -93,6 +93,32 @@ strategy:
     spacing_pct: 1.0
     capital_per_grid_pct: 10.0
 
+  # DCA — dollar-cost averaging (2026-12-15; python backtest.py
+  # --strategy dca / --compare). Spends a fixed amount
+  # (amount_pct of the STARTING balance) on the first candle and
+  # then every interval_candles candles, whatever the price — no
+  # indicators, no signals — blending one stack whose average
+  # cost is total spent / total qty (fees included). The whole
+  # stack sells when the price reaches take_profit_pct above
+  # that average cost (0 = never: pure accumulation), then the
+  # next scheduled buy starts a fresh cycle. No stop-loss and
+  # no trailing stop: in a falling market the buys keep coming
+  # until the cash runs out (the last buy spends whatever cash
+  # remains) or max_buys_per_cycle caps the cycle (0 = no cap).
+  # The max-daily-loss halt and the portfolio breaker still
+  # apply. Defaults: 2% every 24 candles (daily on 1h; a
+  # 1000-candle backtest deploys at most ~84% of the balance if
+  # the take-profit never fires), sell at +10% over average
+  # cost. Backtest-only, like the grid — paper/live still run
+  # the EMA strategy; the default backtest strategy stays ema.
+  # --dca-interval-candles / --dca-amount-pct /
+  # --dca-take-profit-pct override these for one run.
+  dca:
+    interval_candles: 24
+    amount_pct: 2.0
+    take_profit_pct: 10.0
+    max_buys_per_cycle: 0
+
 risk:
   # Fraction of the available balance used for each single trade.
   position_size_pct: 10.0

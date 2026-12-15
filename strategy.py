@@ -21,6 +21,19 @@ trading and live trading.
    sells one spacing above its buy level. No indicators, no signals
    — the grid trades every touch of a level.
 
+4. DCA (see ``dca_params`` / ``dca_take_profit_level``; the engine
+   lives in backtest.run_dca_backtest): dollar-cost averaging.
+   Spend a fixed amount (``amount_pct`` of the starting balance)
+   every ``interval_candles`` candles whatever the price, blending
+   the average cost down (or up) over time; sell the whole stack
+   when the price reaches ``take_profit_pct`` above that blended
+   average cost, then start a fresh cycle. No indicators, no
+   signals, no stop-loss — like the grid, the only other exits
+   are the portfolio breaker and the close-at-end, which is
+   exactly the risk: in a market that falls and stays down the
+   buys keep coming until the cash (or ``max_buys_per_cycle``)
+   runs out.
+
 Exits also happen on stop-loss / take-profit (handled by the caller),
 or on the trailing stop: once the price has risen ``activation_pct``
 above the entry, the stop trails the highest price since entry by
@@ -319,7 +332,46 @@ def grid_levels(anchor_price, levels=10, spacing_pct=1.0):
     spacing above that level). The anchor itself is not a level —
     the grid only buys dips below where it started, never the
     opening price itself.
+
+    Unusable inputs raise ValueError (fixed 2026-12-15): a negative
+    ``spacing_pct`` used to put the buy levels ABOVE the anchor
+    with sell levels below them (every lot a guaranteed loss,
+    bought above the market), a zero spacing stacked every level
+    on the anchor itself (fee churn on every touch), a spacing so
+    wide that ``(levels // 2) * spacing_pct >= 100`` pushed the
+    deepest buy levels to zero or negative prices (a division by
+    the level price, or a negative quantity), and ``levels < 2``
+    silently produced no levels at all. A mistyped grid config
+    should fail loudly at the start of the run, not trade nonsense
+    — the same fail-loudly convention as the empty-frame and
+    empty-symbol-list guards in the backtester.
     """
+    try:
+        anchor_price = float(anchor_price)
+        spacing_pct = float(spacing_pct)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"grid anchor_price and spacing_pct must be numbers, got "
+            f"anchor_price={anchor_price!r}, "
+            f"spacing_pct={spacing_pct!r}")
+    if isinstance(levels, bool) or not isinstance(levels, (int, float)) \
+            or int(levels) != levels or levels < 2:
+        raise ValueError(
+            f"grid levels must be an integer >= 2 (levels // 2 buy "
+            f"levels below the anchor), got {levels!r}")
+    levels = int(levels)
+    if not math.isfinite(anchor_price) or anchor_price <= 0:
+        raise ValueError(
+            f"grid anchor_price must be positive, got {anchor_price!r}")
+    if not math.isfinite(spacing_pct) or spacing_pct <= 0:
+        raise ValueError(
+            f"grid spacing_pct must be positive, got {spacing_pct!r}")
+    if (levels // 2) * spacing_pct >= 100.0:
+        raise ValueError(
+            f"grid spacing_pct {spacing_pct:g} with {levels} levels "
+            f"puts the deepest buy level at or below zero "
+            f"({levels // 2} levels x {spacing_pct:g}% >= 100% below "
+            f"the anchor) — narrow the spacing or use fewer levels")
     n_below = levels // 2
     step = spacing_pct / 100.0
     out = []
@@ -327,6 +379,79 @@ def grid_levels(anchor_price, levels=10, spacing_pct=1.0):
         buy = anchor_price * (1.0 - i * step)
         out.append((buy, buy * (1.0 + step)))
     return out
+
+
+def dca_params(cfg):
+    """Validated DCA parameters from ``strategy.dca`` in config.
+
+    Returns (interval_candles, amount_pct, take_profit_pct,
+    max_buys_per_cycle). Absent section = the defaults (buy 2% of
+    the starting balance every 24 candles — daily on the default
+    1h interval, so a 1000-candle backtest deploys at most ~84%
+    of the balance if the take-profit never fires — sell the
+    stack at +10% over the blended average cost, no per-cycle
+    buy cap). Unusable values raise ValueError naming the key,
+    like ``grid_levels``: a zero/negative interval would buy on
+    every candle (or crash the schedule modulo), a non-positive
+    amount buys nothing while reporting a strategy run, and a
+    negative take-profit would sell the stack below its average
+    cost on the first candle (0 disables the take-profit: pure
+    accumulation until the breaker / close-at-end).
+    """
+    section = ((cfg or {}).get("strategy", {}) or {}).get(
+        "dca", {}) or {}
+    interval = section.get("interval_candles", 24)
+    if isinstance(interval, bool) \
+            or not isinstance(interval, (int, float)) \
+            or int(interval) != interval or interval < 1:
+        raise ValueError(
+            f"dca interval_candles must be a positive integer, "
+            f"got {interval!r}")
+    max_buys = section.get("max_buys_per_cycle", 0)
+    if isinstance(max_buys, bool) \
+            or not isinstance(max_buys, (int, float)) \
+            or int(max_buys) != max_buys or max_buys < 0:
+        raise ValueError(
+            f"dca max_buys_per_cycle must be an integer >= 0 "
+            f"(0 = no cap), got {max_buys!r}")
+    try:
+        amount_pct = float(section.get("amount_pct", 2.0))
+        take_profit_pct = float(section.get("take_profit_pct", 10.0))
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"dca amount_pct and take_profit_pct must be numbers, "
+            f"got amount_pct={section.get('amount_pct')!r}, "
+            f"take_profit_pct={section.get('take_profit_pct')!r}")
+    if not math.isfinite(amount_pct) or amount_pct <= 0:
+        raise ValueError(
+            f"dca amount_pct must be positive, got {amount_pct!r}")
+    if not math.isfinite(take_profit_pct) or take_profit_pct < 0:
+        raise ValueError(
+            f"dca take_profit_pct must be >= 0 (0 disables it), "
+            f"got {take_profit_pct!r}")
+    return int(interval), amount_pct, take_profit_pct, int(max_buys)
+
+
+def dca_take_profit_level(avg_cost, take_profit_pct):
+    """Sell price for a DCA stack, or None when disabled/unusable.
+
+    ``avg_cost`` is the blended, fee-inclusive cost per unit
+    (total spent / total qty); the level sits
+    ``take_profit_pct`` above it. A take-profit of 0 disables
+    the exit (pure accumulation); unusable inputs also return
+    None rather than a level at or below the cost, matching the
+    trailing-stop / ATR fall-back convention.
+    """
+    try:
+        avg_cost = float(avg_cost)
+        take_profit_pct = float(take_profit_pct)
+    except (TypeError, ValueError):
+        return None
+    if (not math.isfinite(avg_cost) or avg_cost <= 0
+            or not math.isfinite(take_profit_pct)
+            or take_profit_pct <= 0):
+        return None
+    return avg_cost * (1.0 + take_profit_pct / 100.0)
 
 
 def latest_signal(df):
