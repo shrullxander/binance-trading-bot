@@ -37,17 +37,19 @@ from datetime import datetime, timezone
 from alerts import AlertSink, build_alert, resolve_alerts
 from backtest import (STRATEGIES, add_dca_arguments,
                       add_dynamic_sizing_arguments,
-                      add_portfolio_breaker_arguments,
+                      add_portfolio_breaker_arguments, add_vwap_arguments,
                       apply_dca_overrides, apply_dynamic_sizing_overrides,
-                      apply_portfolio_breaker_overrides, compare_backtests,
+                      apply_portfolio_breaker_overrides,
+                      apply_vwap_overrides, compare_backtests,
                       load_config, print_comparison, print_multi_symbol,
                       print_summary, resolve_symbols, run_backtest,
                       run_multi_symbol_backtest)
 from market import DEFAULT_BASE_URL, get_klines, get_price, klines_to_df
 from report import run as report_run
-from strategy import (add_atr, add_indicators, add_signals, atr_exit_levels,
-                      portfolio_breaker_from_config,
-                      risk_based_position_fraction, trailing_stop_level)
+from strategy import (add_atr, add_indicators, add_signals, add_vwap,
+                      atr_exit_levels, portfolio_breaker_from_config,
+                      risk_based_position_fraction, trailing_stop_level,
+                      vwap_entry_allowed, vwap_params)
 from tune import add_tune_arguments
 from tune import run_from_args as tune_run
 from walkforward import add_walkforward_arguments
@@ -104,6 +106,12 @@ class TraderState:
             sizing_cfg.get("min_position_pct", 2.0))
         self.sizing_max_pct = float(
             sizing_cfg.get("max_position_pct", 25.0))
+        # VWAP entry filter (see strategy.vwap_entry_allowed):
+        # when enabled, a BUY signal only opens a position when
+        # the live price clears the VWAP of the last closed
+        # candle on the configured side. Exits are untouched.
+        (self.vwap_enabled, self.vwap_mode, self.vwap_period,
+         self.vwap_side, self.vwap_band_pct) = vwap_params(cfg)
         self.peak_price = 0.0  # highest price since entry; trails the stop
         self.max_daily_loss = (
             float(cfg["risk"]["max_daily_loss_pct"]) / 100.0 * self.start_balance
@@ -120,7 +128,16 @@ class TraderState:
         return datetime.now(timezone.utc).date().isoformat()
 
     def daily_loss_hit(self):
-        return self.daily_pnl.get(self._today(), 0.0) <= -self.max_daily_loss
+        # A threshold of 0 (or negative / NaN) disables the halt —
+        # the 0-means-off convention of the trailing stop / DCA
+        # take-profit / portfolio breaker. The bare comparison
+        # used to halt from the first poll at threshold 0
+        # (0 <= -0), blocking every entry while reporting a
+        # normal run (fixed 2026-12-19; the backtester guards
+        # the same way in backtest._daily_loss_halted).
+        return (self.max_daily_loss > 0
+                and self.daily_pnl.get(self._today(), 0.0)
+                <= -self.max_daily_loss)
 
     def record_exit(self, pnl):
         day = self._today()
@@ -224,7 +241,8 @@ def apply_sell_fill(state, filled, price, min_notional, round_qty):
 # Paper trading (simulated, no real money)
 # --------------------------------------------------------------------------
 def paper_step(state, symbol, price, signal, log_trade, now, alert=None,
-               atr=None, breaker_halted=False, force_exit_reason=None):
+               atr=None, breaker_halted=False, force_exit_reason=None,
+               vwap=None):
     """One poll for one symbol: exits first, then entries.
 
     The same state machine the single-symbol paper loop always ran —
@@ -240,7 +258,11 @@ def paper_step(state, symbol, price, signal, log_trade, now, alert=None,
     ``log_trade`` takes (side, symbol, price, qty, reason).
     ``alert`` takes one alert dict (see alerts.build_alert) and is
     called on every entry, exit and halted buy; None disables it.
-    ``breaker_halted`` (portfolio max-drawdown breaker latched)
+    ``vwap`` is the last closed candle's VWAP; with the VWAP
+    entry filter enabled (``strategy.vwap``) a BUY whose live
+    price does not clear it on the configured side is refused
+    (halt alert, reason "vwap-filter"). ``breaker_halted``
+    (portfolio max-drawdown breaker latched)
     refuses every BUY; ``force_exit_reason`` closes an open
     position at ``price`` immediately, whatever the signal — the
     breaker uses it to flatten every symbol when it trips.
@@ -297,6 +319,17 @@ def paper_step(state, symbol, price, signal, log_trade, now, alert=None,
                 alert(build_alert("halt", symbol, mode="paper", side="BUY",
                                   price=price,
                                   reason="portfolio-drawdown",
+                                  cash_usdt=state.cash))
+        elif state.vwap_enabled and not vwap_entry_allowed(
+                price, vwap, side=state.vwap_side,
+                band_pct=state.vwap_band_pct):
+            print(f"[{now}] {symbol} BUY signal ignored: VWAP filter "
+                  f"(price ${price:,.2f} not "
+                  f"{state.vwap_side} VWAP "
+                  f"{'$' + format(vwap, ',.2f') if vwap is not None and vwap == vwap else 'n/a'}).")
+            if alert is not None:
+                alert(build_alert("halt", symbol, mode="paper", side="BUY",
+                                  price=price, reason="vwap-filter",
                                   cash_usdt=state.cash))
         elif state.daily_loss_hit():
             print(f"[{now}] {symbol} BUY signal ignored: max daily loss "
@@ -416,8 +449,13 @@ def run_paper(cfg, iterations=None, poll_seconds=None, symbols_arg=None,
                 try:
                     price = get_price(symbol, base_url=base_url)
                     last_prices[symbol] = price
-                    raw = get_klines(symbol, interval, limit=100,
-                                     base_url=base_url)
+                    # Fetch enough candles for a long rolling
+                    # VWAP window too (the +1 is the forming
+                    # candle dropped below).
+                    raw = get_klines(
+                        symbol, interval,
+                        limit=max(100, state.vwap_period + 1),
+                        base_url=base_url)
                     df = klines_to_df(raw)
                     df = add_indicators(df, strat["ema_fast"],
                                         strat["ema_slow"], strat["rsi_period"])
@@ -425,10 +463,13 @@ def run_paper(cfg, iterations=None, poll_seconds=None, symbols_arg=None,
                     atr_period = int(
                         (strat.get("atr", {}) or {}).get("period", 14))
                     df = add_atr(df, atr_period)
+                    df = add_vwap(df, period=state.vwap_period,
+                                  mode=state.vwap_mode)
                     closed = df.iloc[:-1]  # last candle is still forming
                     signal = str(closed["signal"].iloc[-1])
                     rsi = float(closed["rsi"].iloc[-1])
                     atr_value = float(closed["atr"].iloc[-1])
+                    vwap_value = float(closed["vwap"].iloc[-1])
                 except Exception as exc:  # noqa: BLE001 - keep polling
                     print(f"[paper] {symbol} data error: {exc} "
                           f"(retrying in {poll}s)")
@@ -437,7 +478,8 @@ def run_paper(cfg, iterations=None, poll_seconds=None, symbols_arg=None,
                 action = paper_step(
                     state, symbol, price, signal, log_trade, now,
                     alert=sink.emit if sink.enabled else None,
-                    atr=atr_value, breaker_halted=breaker.halted)
+                    atr=atr_value, breaker_halted=breaker.halted,
+                    vwap=vwap_value)
                 if action == "HOLD":
                     print(f"[{now}] {symbol} ${price:,.2f} | RSI {rsi:.1f} | "
                           f"signal {signal} | equity "
@@ -598,7 +640,9 @@ def run_live(cfg, alerts_flag=None):
         while True:
             try:
                 price = get_price(symbol, base_url=base_url)
-                raw = get_klines(symbol, interval, limit=100, base_url=base_url)
+                raw = get_klines(symbol, interval,
+                                 limit=max(100, state.vwap_period + 1),
+                                 base_url=base_url)
                 df = klines_to_df(raw)
                 df = add_indicators(df, strat["ema_fast"], strat["ema_slow"],
                                     strat["rsi_period"])
@@ -606,9 +650,12 @@ def run_live(cfg, alerts_flag=None):
                 atr_period = int(
                     (strat.get("atr", {}) or {}).get("period", 14))
                 df = add_atr(df, atr_period)
+                df = add_vwap(df, period=state.vwap_period,
+                              mode=state.vwap_mode)
                 closed = df.iloc[:-1]  # last candle is still forming
                 signal = str(closed["signal"].iloc[-1])
                 atr_value = float(closed["atr"].iloc[-1])
+                vwap_value = float(closed["vwap"].iloc[-1])
             except Exception as exc:  # noqa: BLE001 - keep polling on errors
                 print(f"[live] data error: {exc} (retrying)")
                 time.sleep(10)
@@ -677,6 +724,17 @@ def run_live(cfg, alerts_flag=None):
                         sink.emit(build_alert(
                             "halt", symbol, mode="live", side="BUY",
                             price=price, reason="portfolio-drawdown",
+                            cash_usdt=state.cash))
+                elif state.vwap_enabled and not vwap_entry_allowed(
+                        price, vwap_value, side=state.vwap_side,
+                        band_pct=state.vwap_band_pct):
+                    print(f"[{now}] BUY ignored: VWAP filter "
+                          f"(price ${price:,.2f} not "
+                          f"{state.vwap_side} VWAP).")
+                    if sink.enabled:
+                        sink.emit(build_alert(
+                            "halt", symbol, mode="live", side="BUY",
+                            price=price, reason="vwap-filter",
                             cash_usdt=state.cash))
                 elif state.daily_loss_hit():
                     print(f"[{now}] BUY ignored: max daily loss reached.")
@@ -756,6 +814,7 @@ def main():
                              "e.g. 3.0 (implies --atr unless --no-atr is "
                              "given).")
     add_dynamic_sizing_arguments(p_back)
+    add_vwap_arguments(p_back)
     add_portfolio_breaker_arguments(p_back)
     add_dca_arguments(p_back)
     p_back.add_argument("--alerts", action=argparse.BooleanOptionalAction,
@@ -863,6 +922,10 @@ def main():
             risk_pct=args.sizing_risk_pct,
             min_position_pct=args.sizing_min_pct,
             max_position_pct=args.sizing_max_pct)
+        cfg = apply_vwap_overrides(
+            cfg, enabled=args.vwap, mode=args.vwap_mode,
+            period=args.vwap_period, side=args.vwap_side,
+            band_pct=args.vwap_band_pct)
         cfg = apply_portfolio_breaker_overrides(
             cfg, enabled=args.portfolio_breaker,
             max_drawdown_pct=args.portfolio_max_drawdown_pct)

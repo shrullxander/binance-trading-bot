@@ -94,6 +94,20 @@ on the same data with `backtest.py --compare`.
   `--portfolio-max-drawdown-pct`) override it for one backtest
   run; multi-symbol backtests then step all symbols together
   candle by candle so the combined equity is real
+- **VWAP entry filter** (`strategy.vwap`, off by default): a BUY
+  signal from the EMA / RSI + MACD variants only becomes an entry
+  when the close clears the Volume-Weighted Average Price on the
+  configured side — default at/above the rolling 24-candle VWAP
+  (typical price weighted by candle volume), so the
+  volume-weighted trend has to agree with the crossover;
+  `mode: session` anchors at each UTC day's first candle,
+  `side: below` flips the test (mean-reversion), `band_pct`
+  demands a margin past the VWAP. Entries only (exits, grid and
+  DCA untouched; paper/live gate the same way), a missing VWAP
+  blocks the entry, and the summary counts the BUY signals
+  filtered. `--vwap` / `--no-vwap` (plus `--vwap-mode` /
+  `--vwap-period` / `--vwap-side` / `--vwap-band-pct`) override
+  it for one backtest run
 - **Live mode is triple-gated and OFF by default** — it cannot place a
   real order by accident (see [Live trading](#live-trading))
 - **Testnet-first**: live mode defaults to the Binance Spot Testnet,
@@ -163,6 +177,10 @@ python bot.py backtest --no-trailing-stop
 # far from its peak. Multi-symbol runs then step together:
 python bot.py backtest --portfolio-breaker
 python backtest.py --portfolio-max-drawdown-pct 5.0
+# VWAP entry filter: BUY signals only become entries at/above
+# the rolling 24-candle VWAP (session = UTC-day anchored):
+python bot.py backtest --vwap
+python backtest.py --vwap-mode session --strategy rsi_macd
 # Grid-sweep strategy parameters on the same real klines and rank
 # the combinations by return (24 EMA + 16 RSI+MACD combos by
 # default, ~5 seconds on 1000 candles):
@@ -669,6 +687,67 @@ value; valid grids are unchanged. Covered, with the DCA
 strategy, by the new `test_dca.py` — 41 checks. The full suite
 is 350 checks across 11 test files, all passing.)
 
+### VWAP entry filter (2026-12-19)
+
+`python bot.py backtest --vwap` vs the same run without it —
+both on the SAME fetched klines (real 1h klines from
+`data-api.binance.vision`, 7 Nov 12:00 → 19 Dec 02:00 UTC, 999
+closed candles per symbol, $1,000 per symbol, 0.1% taker fee,
+2% stop-loss / 4% take-profit, 1% trailing stop after +2%, 10%
+position size). VWAP defaults: rolling 24 candles, entries only
+at/above the VWAP. EMA drops its 28-candle warm-up (971 candles
+traded, from 8 Nov 16:00); RSI + MACD drops 37 (962, from 9 Nov
+01:00) — the VWAP window fits inside both warm-ups, so filtered
+and unfiltered runs trade the identical window.
+
+| Metric | EMA default | EMA + VWAP | RSI + MACD default | RSI + MACD + VWAP |
+|---|---:|---:|---:|---:|
+| **TOTAL — final balance** | **$2,984.16 (−0.53%)** | **$2,984.16 (−0.53%)** | **$2,923.43 (−2.55%)** | **$2,977.70 (−0.74%)** |
+| TOTAL — buy & hold | −33.99% (mean) | −33.99% (mean) | −32.54% (mean) | −32.54% (mean) |
+| TOTAL — trades | 32 (11 / 21) | 32 (11 / 21) | 112 (36 / 76) | 57 (21 / 36) |
+| TOTAL — win rate / max DD | 34.4% / −1.25% | 34.4% / −1.25% | 32.1% / −3.61% | 36.8% / −1.40% |
+| BUY signals filtered | — | 0 of 32 | — | 55 of 112 |
+| BTCUSDT | −0.53% (11 tr) | −0.53% (11 tr) | −2.29% (35 tr) | −0.34% (17 tr) |
+| ETHUSDT | −0.67% (10 tr) | −0.67% (10 tr) | −2.90% (36 tr) | −1.23% (19 tr) |
+| SOLUSDT | −0.38% (11 tr) | −0.38% (11 tr) | −2.47% (41 tr) | −0.66% (21 tr) |
+
+**Read this plainly: for the EMA default the filter is a no-op
+on this window, and for RSI + MACD it halves the damage without
+creating an edge.** Every one of EMA's 32 crossover BUYs already
+closed at/above the rolling 24-candle VWAP — a fast/slow EMA
+cross up is itself a short-term trend confirmation, so the VWAP
+test had nothing left to reject (identical result to the cent;
+the session-anchored variant filtered exactly 1 BTC signal and
+moved the total to −0.51%, and `side: below` filtered all 32,
+i.e. EMA crossovers on this data never happen under the VWAP).
+RSI + MACD crosses far more often and much of it is churn below
+the VWAP: the filter removed 55 of its 112 entries and the loss
+shrank from −2.55% to −0.74% (win rate 32.1% → 36.8%, worst
+drawdown −3.61% → −1.40%) — the best RSI + MACD number in this
+README, and still a loss on every symbol. One 42-day downtrend
+window cannot tell whether the filtered-out half was noise or
+the filter just sat out a falling market (sitting out is worth
+a lot when buy & hold is −33%); the honest claim is narrower:
+the filter removes counter-VWAP entries, which on this window
+were the losing half of RSI + MACD's churn. Defaults are
+**unchanged** (VWAP stays off) until a second window says
+otherwise. Nothing here justifies live trading.
+
+(Also in this update: a fix for `max_daily_loss_pct: 0` — the
+halt comparison `daily_pnl <= -max_daily_loss` is true from the
+first candle at a zero threshold (`0 <= -0`), so a config
+meaning "no daily halt" silently blocked every entry for the
+whole run while reporting a normal strategy result (a DCA
+backtest at threshold 0 made 0 buys). A threshold of 0, negative
+or NaN now disables the halt — the same 0-means-off convention
+as the trailing stop, the DCA take-profit and the portfolio
+breaker — in every backtest engine and in paper/live
+`TraderState`; a positive threshold halts exactly as before.
+Covered, with the VWAP filter, by the new `test_vwap.py` — 43
+checks. The full suite is 393 checks across 12 test files, all
+passing. The shipped config keeps the 2% threshold, so the
+numbers above are identical before and after the fix.)
+
 ### Parameter tuning
 
 ```bash
@@ -959,6 +1038,11 @@ IP whitelist if your IP is static. The bot never prints or logs your keys.
 | `strategy.atr.period` | `14` | ATR period (candles) |
 | `strategy.atr.stop_mult` | `2.0` | Stop-loss sits this many ATRs below the entry |
 | `strategy.atr.take_profit_mult` | `3.0` | Take-profit sits this many ATRs above the entry |
+| `strategy.vwap.enabled` | `false` | When `true`, EMA / RSI + MACD BUY signals only become entries when the close clears the VWAP (see below); `false` keeps every signal |
+| `strategy.vwap.mode` | `rolling` | `rolling` = last `period` candles; `session` = anchored at each UTC day's first candle |
+| `strategy.vwap.period` | `24` | Rolling VWAP window (candles) |
+| `strategy.vwap.side` | `above` | Entries only at/above the VWAP; `below` flips it (mean-reversion) |
+| `strategy.vwap.band_pct` | `0.0` | Extra margin the close must clear the VWAP by, in percent |
 | `risk.position_size_pct` | `10.0` | % of balance used per trade (clamped to 0–100%: never spends past the balance) |
 | `risk.dynamic_sizing.enabled` | `false` | When `true`, `position_size_pct` is replaced by risk-based sizing (see below); `false` keeps the fixed size |
 | `risk.dynamic_sizing.risk_pct` | `0.2` | Target loss, % of equity, if the ATR stop is hit |
@@ -966,7 +1050,7 @@ IP whitelist if your IP is static. The bot never prints or logs your keys.
 | `risk.dynamic_sizing.max_position_pct` | `25.0` | Largest position dynamic sizing will take, % of equity (never above 100%) |
 | `risk.portfolio_breaker.enabled` | `false` | When `true`, halt ALL symbols (close every position, no new entries) at the drawdown below; `false` keeps trading (see below) |
 | `risk.portfolio_breaker.max_drawdown_pct` | `10.0` | Combined-equity drawdown from peak that trips the breaker; `0`/invalid disables it |
-| `risk.max_daily_loss_pct` | `2.0` | Halt new trades for the day past this loss |
+| `risk.max_daily_loss_pct` | `2.0` | Halt new trades for the day past this loss; `0`/negative disables the halt |
 | `risk.fee_pct` | `0.1` | Taker fee applied in simulations |
 | `account.starting_balance_usdt` | `1000.0` | Virtual / backtest starting cash |
 | `binance.base_url` | `https://data-api.binance.vision` | Public market-data endpoint |
@@ -1105,9 +1189,31 @@ Both signal variants share the same risk controls:
   up across symbols. `--portfolio-max-drawdown-pct` overrides the
   threshold for one backtest run (and implies
   `--portfolio-breaker`).
+- **VWAP entry filter** (2026-12-19, off by default): with
+  `strategy.vwap.enabled: true` (or `bot.py backtest --vwap` /
+  `backtest.py --vwap`), a BUY signal from the EMA / RSI + MACD
+  variants only becomes an entry when the candle's close clears
+  the Volume-Weighted Average Price on the configured side —
+  default at/above the rolling 24-candle VWAP (typical price
+  (high+low+close)/3 weighted by candle volume), so the
+  volume-weighted trend has to agree with the crossover instead
+  of buying into a volume-backed downtrend. `mode: session`
+  anchors the VWAP at each UTC day's first candle (the classic
+  intraday VWAP; the first day of a fetched window may be a
+  partial session), `side: below` buys only under the VWAP
+  (mean-reversion), and `band_pct` demands a margin past it.
+  Entries only: exits are never filtered, the grid and DCA
+  ignore it (no signals), and paper/live gate BUYs the same way
+  against the last closed candle's VWAP (halt alert reason
+  `vwap-filter`). A candle with no VWAP — warm-up, or zero
+  volume in the window — blocks the entry rather than trading
+  unfiltered. Backtest summaries record `vwap_filtered_buys`,
+  how many BUY signals the filter removed. `--vwap-mode` /
+  `--vwap-period` / `--vwap-side` / `--vwap-band-pct` override
+  the parameters for one run (and imply `--vwap`).
 - **Daily loss halt**: if realised losses in one UTC day reach
   `max_daily_loss_pct` of the starting balance, no new trades open until
-  the next day.
+  the next day. A threshold of `0` (or negative) disables the halt.
 
 They are long-only spot strategies: they never short and never use leverage.
 
@@ -1273,6 +1379,8 @@ list is identical to the pre-fix run — it only corrects the curve.)
 | `test_atr.py` | Offline tests for the ATR-based stop-loss / take-profit (no keys/network) |
 | `test_dynamic_sizing.py` | Offline tests for dynamic position sizing + the ATR stop-below-zero fix (no keys/network) |
 | `test_portfolio_breaker.py` | Offline tests for the portfolio max-drawdown circuit breaker + the position-size clamp fix (no keys/network) |
+| `test_dca.py` | Offline tests for the DCA strategy + the grid-levels invalid-input fix (no keys/network) |
+| `test_vwap.py` | Offline tests for the VWAP entry filter + the max-daily-loss zero-threshold fix (no keys/network) |
 | `strategy.py` | EMA + RSI and RSI + MACD indicators and signals |
 | `market.py` | Public Binance market-data helpers |
 | `config.yaml` | All strategy, risk and account settings |

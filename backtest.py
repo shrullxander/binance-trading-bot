@@ -16,7 +16,7 @@ Run standalone:
                        [--interval 1h] [--limit 1000]
                        [--strategy ema|rsi_macd|grid|dca] [--compare]
                        [--no-trailing-stop] [--atr] [--dynamic-sizing]
-                       [--portfolio-breaker] [--alerts]
+                       [--vwap] [--portfolio-breaker] [--alerts]
 
 Or import run_backtest() / compare_backtests() /
 run_multi_symbol_backtest() from bot.py.
@@ -48,6 +48,15 @@ exits are replaced by levels from the ATR frozen at entry.
 --sizing-min-pct / --sizing-max-pct override the parameters) —
 the fixed position_size_pct is replaced by target risk % of equity
 divided by the ATR stop distance, clamped to a min/max fraction.
+--vwap enables the VWAP entry filter for that run (same as
+strategy.vwap.enabled: true; --vwap-mode rolling|session,
+--vwap-period, --vwap-side above|below and --vwap-band-pct
+override the parameters): a BUY signal from the EMA / RSI + MACD
+variants only becomes an entry when the close clears the
+volume-weighted average price on the configured side (default:
+at or above the rolling 24-candle VWAP). Exits, the grid and
+DCA are untouched; the summary records how many BUY signals the
+filter blocked.
 --portfolio-breaker enables the portfolio-level max-drawdown
 circuit breaker for that run (same as risk.portfolio_breaker.enabled:
 true; --portfolio-max-drawdown-pct overrides the threshold): the
@@ -72,10 +81,29 @@ from alerts import AlertSink, build_alert
 from market import (DEFAULT_BASE_URL, drop_forming_candle, get_klines,
                     klines_to_df)
 from strategy import (add_atr, add_indicators, add_rsi_macd_indicators,
-                      add_rsi_macd_signals, add_signals, atr_exit_levels,
-                      dca_params, dca_take_profit_level, grid_levels,
+                      add_rsi_macd_signals, add_signals, add_vwap,
+                      atr_exit_levels, dca_params,
+                      dca_take_profit_level, grid_levels,
                       portfolio_breaker_from_config,
-                      risk_based_position_fraction, trailing_stop_level)
+                      risk_based_position_fraction, trailing_stop_level,
+                      vwap_entry_allowed, vwap_params)
+
+def _daily_loss_halted(daily_pnl, day, max_daily_loss):
+    """True when the day's realised P&L hit the max-daily-loss halt.
+
+    A threshold of 0 (or negative / NaN, via a mistyped
+    ``max_daily_loss_pct``) disables the halt — the same
+    0-means-off convention as the trailing stop, the DCA
+    take-profit and the portfolio breaker. Before this guard
+    (fixed 2026-12-19) the bare ``daily_pnl <= -max_daily_loss``
+    comparison was true from the very first candle when the
+    threshold was 0 (``0 <= -0``), so a config that meant "no
+    daily halt" silently blocked every entry for the whole run
+    while reporting a normal strategy result.
+    """
+    return (max_daily_loss > 0
+            and daily_pnl.get(day, 0.0) <= -max_daily_loss)
+
 
 STRATEGIES = ("ema", "rsi_macd", "grid", "dca")
 # Strategies with their own engine (no signals, no ATR exits, no
@@ -126,7 +154,58 @@ def _apply_strategy(df, cfg, strategy_name):
                 "enabled", False):
             df = add_atr(df, int(atr_cfg.get("period", 14)))
             warmup = max(warmup, int(atr_cfg.get("period", 14)) + 2)
+        # VWAP entry filter: a BUY signal whose close does not
+        # clear the VWAP (configured side/band) is downgraded to
+        # HOLD before the engine ever sees it, and marked in
+        # vwap_blocked so the summary can count what the filter
+        # removed. SELL signals are never filtered — the filter
+        # gates entries only. The grid and DCA have no signals
+        # and ignore it, like the ATR exits / dynamic sizing.
+        vwap_enabled, vwap_mode, vwap_period, vwap_side, \
+            vwap_band = vwap_params(cfg)
+        if vwap_enabled:
+            df = add_vwap(df, period=vwap_period, mode=vwap_mode)
+            blocked = []
+            for _, row in df.iterrows():
+                blocked.append(
+                    row["signal"] == "BUY"
+                    and not vwap_entry_allowed(
+                        row["close"], row["vwap"],
+                        side=vwap_side, band_pct=vwap_band))
+            df["vwap_blocked"] = blocked
+            df.loc[df["vwap_blocked"], "signal"] = "HOLD"
+            if vwap_mode == "rolling":
+                # First valid rolling VWAP is candle period - 1;
+                # with the default period 24 the EMA warm-up (28)
+                # already covers it, so the traded window — and
+                # the buy-and-hold figure — stay identical to the
+                # unfiltered run.
+                warmup = max(warmup, vwap_period - 1)
     return df, warmup
+
+
+def _vwap_summary_fields(cfg, strategy_name, df=None):
+    """VWAP-filter state as summary-dict fields.
+
+    The grid and DCA ignore the filter (no signals), so they
+    report it off, like dynamic sizing. ``df`` is the traded
+    (post-warm-up) frame; its vwap_blocked column counts the BUY
+    signals the filter removed from the traded window.
+    """
+    enabled, mode, period, side, band_pct = vwap_params(cfg)
+    if strategy_name in _ENGINE_STRATEGIES:
+        enabled = False
+    blocked = 0
+    if enabled and df is not None and "vwap_blocked" in df.columns:
+        blocked = int(df["vwap_blocked"].sum())
+    return {
+        "vwap_enabled": enabled,
+        "vwap_mode": mode,
+        "vwap_period": period,
+        "vwap_side": side,
+        "vwap_band_pct": band_pct,
+        "vwap_filtered_buys": blocked,
+    }
 
 
 def run_grid_backtest(cfg, symbol, interval, df, alert=None):
@@ -263,7 +342,8 @@ def run_grid_backtest(cfg, symbol, interval, df, alert=None):
                 slots[i] = None
 
         # Buys: every empty slot whose level this candle touched.
-        halted = daily_pnl.get(day_key(ts), 0.0) <= -max_daily_loss
+        halted = _daily_loss_halted(daily_pnl, day_key(ts),
+                                    max_daily_loss)
         halt_alerted = False
         for i, (buy_level, sell_level) in enumerate(buy_levels):
             if slots[i] is not None or low > buy_level:
@@ -360,6 +440,7 @@ def run_grid_backtest(cfg, symbol, interval, df, alert=None):
         "sizing_min_position_pct": 0.0,
         "sizing_max_position_pct": 0.0,
         **breaker.summary_fields(),
+        **_vwap_summary_fields(cfg, "grid"),
         "starting_balance_usdt": start_balance,
         "final_balance_usdt": round(cash, 2),
         "total_return_pct": round((cash / start_balance - 1.0) * 100.0, 2),
@@ -486,7 +567,8 @@ def run_dca_backtest(cfg, symbol, interval, df, alert=None):
 
         # Scheduled buy: first candle, then every interval_candles.
         if idx % interval_candles == 0:
-            halted = daily_pnl.get(day_key(ts), 0.0) <= -max_daily_loss
+            halted = _daily_loss_halted(daily_pnl, day_key(ts),
+                                    max_daily_loss)
             capped = max_buys > 0 and buys_in_cycle >= max_buys
             if breaker.halted or halted:
                 if alert is not None:
@@ -553,6 +635,7 @@ def run_dca_backtest(cfg, symbol, interval, df, alert=None):
         "sizing_min_position_pct": 0.0,
         "sizing_max_position_pct": 0.0,
         **breaker.summary_fields(),
+        **_vwap_summary_fields(cfg, "dca"),
         "starting_balance_usdt": start_balance,
         "final_balance_usdt": round(cash, 2),
         "total_return_pct": round((cash / start_balance - 1.0) * 100.0, 2),
@@ -766,7 +849,8 @@ def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None,
             # below — the old code used `continue` here, which dropped
             # the equity point and shifted every later point one
             # candle early relative to its timestamp.
-            halted = daily_pnl.get(day_key(ts), 0.0) <= -max_daily_loss
+            halted = _daily_loss_halted(daily_pnl, day_key(ts),
+                                    max_daily_loss)
             spend = cash * pos_pct
             if sizing_enabled and "atr" in df.columns:
                 # Risk-based fraction from this candle's ATR; a
@@ -868,6 +952,7 @@ def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None,
         "sizing_min_position_pct": sizing_min_pct,
         "sizing_max_position_pct": sizing_max_pct,
         **breaker.summary_fields(),
+        **_vwap_summary_fields(cfg, strategy_name, df),
         "starting_balance_usdt": start_balance,
         "final_balance_usdt": round(cash, 2),
         "total_return_pct": round((cash / start_balance - 1.0) * 100.0, 2),
@@ -897,6 +982,21 @@ def _breaker_line(summary):
     return "off"
 
 
+def _vwap_line(summary):
+    if summary.get("vwap_enabled"):
+        mode = summary.get("vwap_mode", "rolling")
+        window = (f"rolling {summary.get('vwap_period')}-candle"
+                  if mode == "rolling" else "session (UTC day)")
+        band = summary.get("vwap_band_pct", 0.0)
+        band_txt = f" by {band:g}%" if band else ""
+        return (f"on, entries only "
+                f"{'at/above' if summary.get('vwap_side') == 'above' else 'at/below'}"
+                f" the {window} VWAP{band_txt} — "
+                f"{summary.get('vwap_filtered_buys', 0)} BUY "
+                f"signal(s) filtered")
+    return "off"
+
+
 def _sizing_line(summary):
     if summary.get("dynamic_sizing_enabled"):
         return (f"risk {summary.get('sizing_risk_pct'):g}% of equity / "
@@ -923,6 +1023,7 @@ def print_summary(summary):
     else:
         print("ATR stops:       off (fixed stop-loss / take-profit)")
     print(f"Dynamic sizing:  {_sizing_line(summary)}")
+    print(f"VWAP filter:     {_vwap_line(summary)}")
     if summary.get("strategy") == "dca":
         tp = summary.get("dca_take_profit_pct", 0.0)
         print(f"DCA:             buy ${summary.get('dca_amount_usdt'):,.2f} "
@@ -990,6 +1091,7 @@ def print_comparison(results):
     else:
         print("ATR stops: off (fixed stop-loss / take-profit)")
     print(f"Dynamic sizing: {_sizing_line(first)}")
+    print(f"VWAP filter: {_vwap_line(first)}")
     print(f"Portfolio breaker: {_breaker_line(first)}")
     print(f"Starting balance: ${first['starting_balance_usdt']:,.2f}")
     rows = [
@@ -1130,6 +1232,14 @@ def aggregate_summaries(summaries):
         "portfolio_peak_equity_usdt": None,
         "portfolio_drawdown_pct": None,
         "portfolio_worst_drawdown_pct": None,
+        # VWAP filter state from the runs; blocked BUYs sum.
+        "vwap_enabled": bool(summaries[0].get("vwap_enabled", False)),
+        "vwap_mode": summaries[0].get("vwap_mode", "rolling"),
+        "vwap_period": summaries[0].get("vwap_period", 24),
+        "vwap_side": summaries[0].get("vwap_side", "above"),
+        "vwap_band_pct": summaries[0].get("vwap_band_pct", 0.0),
+        "vwap_filtered_buys": sum(
+            s.get("vwap_filtered_buys", 0) for s in summaries),
     }
 
 
@@ -1391,8 +1501,8 @@ def _run_joint_portfolio_backtest(cfg, symbols, interval, limit, base_url,
             price = float(row["close"])
             if strategy_name == "grid":
                 low = float(row["low"])
-                halted_day = state["daily_pnl"].get(
-                    day_key(ts), 0.0) <= -max_daily_loss
+                halted_day = _daily_loss_halted(
+                    state["daily_pnl"], day_key(ts), max_daily_loss)
                 halt_alerted = False
                 capital = start_balance * grid_capital_pct / 100.0
                 for i, (buy_level, sell_level) in enumerate(
@@ -1425,8 +1535,9 @@ def _run_joint_portfolio_backtest(cfg, symbols, interval, limit, base_url,
                             timestamp=ts))
             elif strategy_name == "dca":
                 if state["candle_idx"] % dca_interval == 0:
-                    halted_day = state["daily_pnl"].get(
-                        day_key(ts), 0.0) <= -max_daily_loss
+                    halted_day = _daily_loss_halted(
+                        state["daily_pnl"], day_key(ts),
+                        max_daily_loss)
                     capped = (dca_max_buys > 0
                               and state["buys_in_cycle"] >= dca_max_buys)
                     if breaker.halted or halted_day:
@@ -1455,8 +1566,8 @@ def _run_joint_portfolio_backtest(cfg, symbols, interval, limit, base_url,
                                 reason="dca-buy",
                                 cash_usdt=state["cash"], timestamp=ts))
             elif state["qty"] == 0 and row["signal"] == "BUY":
-                halted_day = state["daily_pnl"].get(
-                    day_key(ts), 0.0) <= -max_daily_loss
+                halted_day = _daily_loss_halted(
+                    state["daily_pnl"], day_key(ts), max_daily_loss)
                 spend = state["cash"] * pos_pct
                 if sizing_enabled and "atr" in state["df"].columns:
                     try:
@@ -1559,6 +1670,7 @@ def _run_joint_portfolio_backtest(cfg, symbols, interval, limit, base_url,
                 sizing_max_pct
                 if strategy_name not in _ENGINE_STRATEGIES else 0.0),
             **breaker.summary_fields(),
+            **_vwap_summary_fields(cfg, strategy_name, df),
             "starting_balance_usdt": start_balance,
             "final_balance_usdt": round(state["cash"], 2),
             "total_return_pct": round(
@@ -1673,6 +1785,7 @@ def print_multi_symbol(results, aggregate):
              "combined equity curve's."
              if aggregate.get("portfolio_breaker_enabled") else "."))
     print(f"Portfolio breaker: {_breaker_line(aggregate)}")
+    print(f"VWAP filter: {_vwap_line(aggregate)}")
     rows = [
         ("Candles", lambda s: str(s["candles"])),
         ("Period start",
@@ -1771,6 +1884,69 @@ def add_dynamic_sizing_arguments(parser):
                         help="Maximum position, %% of equity, e.g. 25.0 "
                              "(implies --dynamic-sizing unless "
                              "--no-dynamic-sizing is given).")
+    return parser
+
+
+def apply_vwap_overrides(cfg, enabled=None, mode=None, period=None,
+                         side=None, band_pct=None):
+    """Apply --vwap CLI overrides; return the config to use.
+
+    Any parameter flag implies enabling (unless an explicit
+    --no-vwap was given), mirroring the --atr flags. The input
+    config is never mutated: overrides land on a deep copy.
+    Values are validated by strategy.vwap_params when a signal
+    strategy runs, so a bad flag fails with the same message as
+    a bad config value. Shared by backtest.py and bot.py.
+    """
+    if (enabled is None and mode is None and period is None
+            and side is None and band_pct is None):
+        return cfg
+    cfg = copy.deepcopy(cfg)
+    vwap_cfg = cfg.setdefault("strategy", {}).setdefault("vwap", {})
+    if enabled is not None:
+        vwap_cfg["enabled"] = bool(enabled)
+    else:
+        vwap_cfg["enabled"] = True
+    if mode is not None:
+        vwap_cfg["mode"] = mode
+    if period is not None:
+        vwap_cfg["period"] = period
+    if side is not None:
+        vwap_cfg["side"] = side
+    if band_pct is not None:
+        vwap_cfg["band_pct"] = band_pct
+    return cfg
+
+
+def add_vwap_arguments(parser):
+    """Shared --vwap flags for backtest.py / bot.py."""
+    parser.add_argument("--vwap",
+                        action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Enable (--vwap) or disable (--no-vwap) "
+                             "the VWAP entry filter for this run "
+                             "(overrides strategy.vwap.enabled; "
+                             "EMA / RSI + MACD entries only).")
+    parser.add_argument("--vwap-mode", default=None,
+                        choices=["rolling", "session"],
+                        help="VWAP window: rolling (last "
+                             "--vwap-period candles) or session "
+                             "(from each UTC day's first candle). "
+                             "Implies --vwap unless --no-vwap is "
+                             "given.")
+    parser.add_argument("--vwap-period", type=int, default=None,
+                        help="Rolling VWAP window in candles, e.g. "
+                             "24 (implies --vwap unless --no-vwap "
+                             "is given).")
+    parser.add_argument("--vwap-side", default=None,
+                        choices=["above", "below"],
+                        help="Entries only at/above (default) or "
+                             "at/below the VWAP (implies --vwap "
+                             "unless --no-vwap is given).")
+    parser.add_argument("--vwap-band-pct", type=float, default=None,
+                        help="Demand the close clear the VWAP by "
+                             "this %% margin, e.g. 0.5 (implies "
+                             "--vwap unless --no-vwap is given).")
     return parser
 
 
@@ -1892,6 +2068,7 @@ def main():
                              "e.g. 3.0 (implies --atr unless --no-atr is "
                              "given).")
     add_dynamic_sizing_arguments(parser)
+    add_vwap_arguments(parser)
     add_portfolio_breaker_arguments(parser)
     add_dca_arguments(parser)
     parser.add_argument("--alerts", action=argparse.BooleanOptionalAction,
@@ -1932,6 +2109,10 @@ def main():
         risk_pct=args.sizing_risk_pct,
         min_position_pct=args.sizing_min_pct,
         max_position_pct=args.sizing_max_pct)
+    cfg = apply_vwap_overrides(
+        cfg, enabled=args.vwap, mode=args.vwap_mode,
+        period=args.vwap_period, side=args.vwap_side,
+        band_pct=args.vwap_band_pct)
     cfg = apply_portfolio_breaker_overrides(
         cfg, enabled=args.portfolio_breaker,
         max_drawdown_pct=args.portfolio_max_drawdown_pct)

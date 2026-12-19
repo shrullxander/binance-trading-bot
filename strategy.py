@@ -57,6 +57,24 @@ to a min/max position percent — so a volatile market gets a smaller
 position and a calm one a larger position for the same dollar risk
 if the stop is hit.
 
+VWAP entry filter (see ``compute_vwap`` / ``vwap_entry_allowed``):
+when the ``vwap`` section of the config is enabled, a BUY signal
+from either signal strategy (EMA, RSI + MACD) only becomes an
+entry when the candle's close is on the configured side of the
+Volume-Weighted Average Price — by default at or above the
+rolling 24-candle VWAP (a day on the default 1h interval), i.e.
+the volume-weighted trend agrees with the crossover instead of
+the bot buying into a volume-backed downtrend. ``mode: session``
+anchors the VWAP at each UTC day's first candle (the classic
+intraday VWAP) instead of a rolling window; ``side: below``
+flips the test (buy only under VWAP, a mean-reversion reading);
+``band_pct`` demands the close clear the VWAP by that margin.
+The filter gates entries only — exits, the grid and DCA are
+untouched. A candle whose VWAP is unavailable (warm-up, or zero
+volume in the window) blocks the entry rather than trading
+unfiltered: an enabled filter that silently passes is worse
+than no filter.
+
 Portfolio max-drawdown circuit breaker (see ``PortfolioBreaker``):
 when ``risk.portfolio_breaker`` is enabled, the COMBINED equity of
 every symbol is tracked against its running peak; once the drawdown
@@ -187,6 +205,127 @@ def risk_based_position_fraction(price, atr, risk_pct, stop_mult,
     fraction = max(min_position_pct / 100.0,
                    min(max_position_pct / 100.0, fraction))
     return min(fraction, 1.0)
+
+
+VWAP_MODES = ("rolling", "session")
+VWAP_SIDES = ("above", "below")
+
+
+def compute_vwap(high, low, close, volume, period=24, mode="rolling"):
+    """Volume-Weighted Average Price from candle typical prices.
+
+    Typical price is (high + low + close) / 3, the textbook VWAP
+    input. ``mode="rolling"`` averages the last ``period`` candles
+    (the first ``period - 1`` values are NaN — the caller folds
+    the period into the warm-up, like the ATR). ``mode="session"``
+    accumulates from each UTC calendar day's first candle (the
+    index must be datetimes, as klines_to_df produces; the first
+    day of a fetched window may start mid-day, so its VWAP is a
+    partial session) and ``period`` is ignored. Candles with
+    missing or negative volume contribute nothing; a window /
+    session-so-far with zero total volume gives NaN (no VWAP is
+    defined), never a fabricated price.
+    """
+    if mode not in VWAP_MODES:
+        raise ValueError(
+            f"vwap mode must be one of {VWAP_MODES}, got {mode!r}")
+    if isinstance(period, bool) \
+            or not isinstance(period, (int, float)) \
+            or int(period) != period or period < 1:
+        raise ValueError(
+            f"vwap period must be a positive integer, got {period!r}")
+    period = int(period)
+    typical = (high + low + close) / 3.0
+    vol = volume.where(volume > 0, 0.0).fillna(0.0)
+    pv = typical * vol
+    if mode == "rolling":
+        cum_pv = pv.rolling(period, min_periods=period).sum()
+        cum_vol = vol.rolling(period, min_periods=period).sum()
+    else:
+        day = pd.Series(close.index.date, index=close.index)
+        cum_pv = pv.groupby(day).cumsum()
+        cum_vol = vol.groupby(day).cumsum()
+    return cum_pv / cum_vol.replace(0, float("nan"))
+
+
+def add_vwap(df, period=24, mode="rolling"):
+    """Add a 'vwap' column to a candle DataFrame."""
+    out = df.copy()
+    out["vwap"] = compute_vwap(out["high"], out["low"], out["close"],
+                               out["volume"], period=period, mode=mode)
+    return out
+
+
+def vwap_params(cfg):
+    """Validated VWAP-filter parameters from ``strategy.vwap``.
+
+    Returns (enabled, mode, period, side, band_pct). Absent
+    section = disabled with the defaults (rolling 24, above,
+    no band), matching the ATR / dynamic-sizing sections.
+    Unusable values raise ValueError naming the key, like
+    ``dca_params``: an unknown mode/side or a non-positive period
+    would otherwise filter on nonsense, and a band of 100% or
+    more on the ``below`` side demands a close at or below zero,
+    which no candle can satisfy — the filter would silently
+    block every entry forever while reporting itself as on.
+    """
+    section = ((cfg or {}).get("strategy", {}) or {}).get(
+        "vwap", {}) or {}
+    mode = section.get("mode", "rolling")
+    if mode not in VWAP_MODES:
+        raise ValueError(
+            f"vwap mode must be one of {VWAP_MODES}, got {mode!r}")
+    side = section.get("side", "above")
+    if side not in VWAP_SIDES:
+        raise ValueError(
+            f"vwap side must be one of {VWAP_SIDES}, got {side!r}")
+    period = section.get("period", 24)
+    if isinstance(period, bool) \
+            or not isinstance(period, (int, float)) \
+            or int(period) != period or period < 1:
+        raise ValueError(
+            f"vwap period must be a positive integer, got {period!r}")
+    try:
+        band_pct = float(section.get("band_pct", 0.0))
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"vwap band_pct must be a number, "
+            f"got {section.get('band_pct')!r}")
+    if not math.isfinite(band_pct) or not 0.0 <= band_pct < 100.0:
+        raise ValueError(
+            f"vwap band_pct must be >= 0 and < 100, got {band_pct!r}")
+    return (bool(section.get("enabled", False)), mode, int(period),
+            side, band_pct)
+
+
+def vwap_entry_allowed(price, vwap, side="above", band_pct=0.0):
+    """True when ``price`` clears the VWAP filter for a long entry.
+
+    ``side="above"`` (trend confirmation) needs
+    ``price >= vwap * (1 + band_pct / 100)``; ``side="below"``
+    (mean reversion) needs ``price <= vwap * (1 - band_pct /
+    100)``. An unavailable VWAP (None / NaN — warm-up or a
+    zero-volume window) or any unusable input returns False:
+    the filter is opt-in, so failing closed (skip this entry)
+    is the honest reading, unlike the ATR exits where falling
+    back to the fixed levels still protects the position.
+    """
+    if side not in VWAP_SIDES:
+        return False
+    try:
+        price = float(price)
+        vwap = float(vwap)
+        band_pct = float(band_pct)
+    except (TypeError, ValueError):
+        return False
+    if (not math.isfinite(price) or price <= 0
+            or not math.isfinite(vwap) or vwap <= 0
+            or not math.isfinite(band_pct)
+            or not 0.0 <= band_pct < 100.0):
+        return False
+    if side == "above":
+        return price >= vwap * (1.0 + band_pct / 100.0)
+    return price <= vwap * (1.0 - band_pct / 100.0)
 
 
 def compute_rsi(close, period=14):

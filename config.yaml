@@ -64,6 +64,31 @@ strategy:
     stop_mult: 2.0
     take_profit_mult: 3.0
 
+  # VWAP entry filter (2026-12-19): when enabled, a BUY signal
+  # from the EMA / RSI + MACD variants only becomes an entry
+  # when the close clears the Volume-Weighted Average Price on
+  # the configured side — default at/above the rolling
+  # 24-candle VWAP (a day on the 1h interval), so the
+  # volume-weighted trend has to agree with the crossover
+  # instead of buying into a volume-backed downtrend.
+  # mode: session anchors the VWAP at each UTC day's first
+  # candle (classic intraday VWAP; period ignored); side: below
+  # flips the test (buy only under VWAP, mean-reversion);
+  # band_pct demands the close clear the VWAP by that margin.
+  # Entries only — exits, grid and DCA are untouched — and a
+  # candle with no VWAP (warm-up / zero volume) blocks the
+  # entry rather than trading unfiltered. Disabled by default
+  # so the historical baseline numbers stay comparable; --vwap
+  # (plus --vwap-mode / --vwap-period / --vwap-side /
+  # --vwap-band-pct) overrides it for one backtest run, and the
+  # summary counts the BUY signals it filtered.
+  vwap:
+    enabled: false
+    mode: rolling
+    period: 24
+    side: above
+    band_pct: 0.0
+
   # RSI + MACD variant (python backtest.py --strategy rsi_macd /
   # --compare). Same stop-loss / take-profit / sizing / fees as the
   # EMA variant — only the signal logic differs.
@@ -166,6 +191,7 @@ risk:
     max_drawdown_pct: 10.0
   # If realised losses in one UTC day reach this % of the starting
   # balance, no new trades are opened for the rest of the day.
+  # 0 (or negative) disables the halt entirely.
   max_daily_loss_pct: 2.0
   # Binance Spot taker fee (0.1% by default; 0.075% with BNB discount).
   fee_pct: 0.1
