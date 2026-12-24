@@ -1,5 +1,5 @@
-"""Backtester for the EMA-crossover + RSI, RSI + MACD, grid and
-DCA strategies.
+"""Backtester for the EMA-crossover + RSI, RSI + MACD, Bollinger
+Bands mean-reversion, grid and DCA strategies.
 
 Fetches historical klines from Binance's PUBLIC market-data endpoint
 (no API keys needed) and simulates the strategy candle by candle,
@@ -14,7 +14,7 @@ Run standalone:
     python backtest.py [--config config.yaml] [--symbol BTCUSDT]
                        [--symbols BTCUSDT,ETHUSDT,SOLUSDT]
                        [--interval 1h] [--limit 1000]
-                       [--strategy ema|rsi_macd|grid|dca] [--compare]
+                       [--strategy ema|rsi_macd|bollinger|grid|dca] [--compare]
                        [--no-trailing-stop] [--atr] [--dynamic-sizing]
                        [--vwap] [--portfolio-breaker] [--alerts]
 
@@ -35,7 +35,11 @@ its exits are its sell levels and the close-at-end. DCA likewise has
 no stop-loss / trailing stop; its exits are the take-profit over the
 blended average cost and the close-at-end. --dca-interval-candles /
 --dca-amount-pct / --dca-take-profit-pct override strategy.dca for
-one run, mirroring the --atr flags.)
+one run, mirroring the --atr flags. Bollinger is a signal variant
+like EMA / RSI + MACD — same exits, sizing, ATR / dynamic-sizing /
+VWAP options — buying the close's re-cross above the lower band
+and selling at the middle band; --bollinger-period /
+--bollinger-num-std override strategy.bollinger for one run.)
 --no-trailing-stop disables the trailing stop for that run (same as
 setting strategy.trailing_stop_pct: 0 in config.yaml), so the default
 strategy can be compared with and without it on identical data.
@@ -51,7 +55,7 @@ divided by the ATR stop distance, clamped to a min/max fraction.
 --vwap enables the VWAP entry filter for that run (same as
 strategy.vwap.enabled: true; --vwap-mode rolling|session,
 --vwap-period, --vwap-side above|below and --vwap-band-pct
-override the parameters): a BUY signal from the EMA / RSI + MACD
+override the parameters): a BUY signal from a signal variant
 variants only becomes an entry when the close clears the
 volume-weighted average price on the configured side (default:
 at or above the rolling 24-candle VWAP). Exits, the grid and
@@ -80,13 +84,16 @@ import pandas as pd
 from alerts import AlertSink, build_alert
 from market import (DEFAULT_BASE_URL, drop_forming_candle, get_klines,
                     klines_to_df)
-from strategy import (add_atr, add_indicators, add_rsi_macd_indicators,
-                      add_rsi_macd_signals, add_signals, add_vwap,
-                      atr_exit_levels, dca_params,
+from strategy import (add_atr, add_bollinger_indicators,
+                      add_bollinger_signals, add_indicators,
+                      add_rsi_macd_indicators, add_rsi_macd_signals,
+                      add_signals, add_vwap, atr_exit_levels,
+                      bollinger_params, dca_params,
                       dca_take_profit_level, grid_levels,
                       portfolio_breaker_from_config,
                       risk_based_position_fraction, trailing_stop_level,
-                      vwap_entry_allowed, vwap_params)
+                      validate_fixed_exit_pcts, vwap_entry_allowed,
+                      vwap_params)
 
 def _daily_loss_halted(daily_pnl, day, max_daily_loss):
     """True when the day's realised P&L hit the max-daily-loss halt.
@@ -105,7 +112,10 @@ def _daily_loss_halted(daily_pnl, day, max_daily_loss):
             and daily_pnl.get(day, 0.0) <= -max_daily_loss)
 
 
-STRATEGIES = ("ema", "rsi_macd", "grid", "dca")
+STRATEGIES = ("ema", "rsi_macd", "bollinger", "grid", "dca")
+# Strategies driven by BUY/SELL signals through the shared engine
+# (fixed/ATR exits, trailing stop, dynamic sizing, VWAP filter).
+_SIGNAL_STRATEGIES = ("ema", "rsi_macd", "bollinger")
 # Strategies with their own engine (no signals, no ATR exits, no
 # dynamic sizing, no trailing stop): the grid and DCA.
 _ENGINE_STRATEGIES = ("grid", "dca")
@@ -128,6 +138,14 @@ def _apply_strategy(df, cfg, strategy_name):
         # slow EMA's history plus its own span before it is meaningful.
         warmup = max(rm.get("macd_slow", 26) + rm.get("macd_signal", 9),
                      rm.get("rsi_period", 14)) + 2
+    elif strategy_name == "bollinger":
+        period, num_std = bollinger_params(cfg)
+        df = add_bollinger_indicators(df, period, num_std)
+        df = add_bollinger_signals(df)
+        # First full band is candle period - 1 and a re-cross needs
+        # the previous candle's band too; +2 matches the other
+        # signal variants' conservative warm-up.
+        warmup = period + 2
     elif strategy_name == "ema":
         df = add_indicators(df, strat["ema_fast"], strat["ema_slow"],
                             strat["rsi_period"])
@@ -143,7 +161,7 @@ def _apply_strategy(df, cfg, strategy_name):
     else:
         raise ValueError(f"unknown strategy {strategy_name!r} "
                          f"(expected one of {STRATEGIES})")
-    if strategy_name in ("ema", "rsi_macd"):
+    if strategy_name in _SIGNAL_STRATEGIES:
         # ATR exits and dynamic sizing both need the ATR column
         # (and its warm-up) on the signal strategies; the grid and
         # DCA have neither (fixed capital per level / per buy).
@@ -733,6 +751,11 @@ def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None,
         # DCA holds one blended stack built by scheduled buys, so
         # it likewise runs its own engine.
         return run_dca_backtest(cfg, symbol, interval, df, alert=alert)
+    # Signal strategies only (grid/DCA returned above): refuse
+    # inverted fixed exits instead of trading them (see
+    # strategy.validate_fixed_exit_pcts).
+    validate_fixed_exit_pcts(strat["stop_loss_pct"],
+                             strat["take_profit_pct"])
 
     cash = start_balance
     qty = 0.0
@@ -964,6 +987,10 @@ def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None,
         "max_drawdown_pct": round(max_dd, 2) if pd.notna(max_dd) else 0.0,
         "total_pnl_usdt": round(cash - start_balance, 2),
     }
+    if strategy_name == "bollinger":
+        period, num_std = bollinger_params(cfg)
+        summary.update({"bollinger_period": period,
+                        "bollinger_num_std": num_std})
     return summary, pd.DataFrame(trades)
 
 
@@ -1033,6 +1060,10 @@ def print_summary(summary):
                  if tp > 0 else "no take-profit (accumulate only)")
               + f" — {summary.get('dca_buys')} buys, "
                 f"{summary.get('dca_cycles')} cycle(s)")
+    if summary.get("strategy") == "bollinger":
+        print(f"Bollinger:       period {summary.get('bollinger_period')}, "
+              f"{summary.get('bollinger_num_std'):g} std — buy the "
+              f"re-cross above the lower band, sell at the middle band")
     print(f"Portfolio breaker: {_breaker_line(summary)}")
     print(f"Starting balance:  ${summary['starting_balance_usdt']:,.2f}")
     print(f"Final balance:     ${summary['final_balance_usdt']:,.2f}")
@@ -1240,6 +1271,10 @@ def aggregate_summaries(summaries):
         "vwap_band_pct": summaries[0].get("vwap_band_pct", 0.0),
         "vwap_filtered_buys": sum(
             s.get("vwap_filtered_buys", 0) for s in summaries),
+        # Bollinger parameters from the runs (None for other
+        # strategies, whose summaries carry no such keys).
+        "bollinger_period": summaries[0].get("bollinger_period"),
+        "bollinger_num_std": summaries[0].get("bollinger_num_std"),
     }
 
 
@@ -1287,6 +1322,9 @@ def _run_joint_portfolio_backtest(cfg, symbols, interval, limit, base_url,
     grid_capital_pct = float(grid_cfg.get("capital_per_grid_pct", 10.0))
     (dca_interval, dca_amount_pct, dca_tp_pct,
      dca_max_buys) = dca_params(cfg)
+    if strategy_name not in _ENGINE_STRATEGIES:
+        validate_fixed_exit_pcts(strat["stop_loss_pct"],
+                                 strat["take_profit_pct"])
     dca_amount = start_balance * dca_amount_pct / 100.0
 
     states = {}
@@ -1693,6 +1731,10 @@ def _run_joint_portfolio_backtest(cfg, symbols, interval, limit, base_url,
                 "grid_capital_per_grid_pct": grid_capital_pct,
                 "grid_anchor_price": round(state["anchor"], 2),
             })
+        if strategy_name == "bollinger":
+            period, num_std = bollinger_params(cfg)
+            summary.update({"bollinger_period": period,
+                            "bollinger_num_std": num_std})
         if strategy_name == "dca":
             summary.update({
                 "dca_interval_candles": dca_interval,
@@ -1992,6 +2034,40 @@ def add_portfolio_breaker_arguments(parser):
     return parser
 
 
+def apply_bollinger_overrides(cfg, period=None, num_std=None):
+    """Apply --bollinger-* CLI overrides; return the config to use.
+
+    The input config is never mutated: overrides land on a deep
+    copy. Shared by backtest.py and bot.py backtest. Values are
+    validated by strategy.bollinger_params when the Bollinger
+    variant runs, so a bad flag fails with the same message as a
+    bad config value.
+    """
+    if period is None and num_std is None:
+        return cfg
+    cfg = copy.deepcopy(cfg)
+    bb_cfg = cfg.setdefault("strategy", {}).setdefault("bollinger", {})
+    if period is not None:
+        bb_cfg["period"] = period
+    if num_std is not None:
+        bb_cfg["num_std"] = num_std
+    return cfg
+
+
+def add_bollinger_arguments(parser):
+    """Shared --bollinger-* flags for backtest.py / bot.py."""
+    parser.add_argument("--bollinger-period", type=int, default=None,
+                        help="Bollinger SMA window in candles, e.g. "
+                             "20 (overrides strategy.bollinger.period; "
+                             "only affects --strategy bollinger / "
+                             "--compare).")
+    parser.add_argument("--bollinger-num-std", type=float, default=None,
+                        help="Bollinger band width in standard "
+                             "deviations, e.g. 2.0 (overrides "
+                             "strategy.bollinger.num_std).")
+    return parser
+
+
 def apply_dca_overrides(cfg, interval_candles=None, amount_pct=None,
                         take_profit_pct=None):
     """Apply --dca-* CLI overrides; return the config to use.
@@ -2035,8 +2111,8 @@ def add_dca_arguments(parser):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Backtest the EMA+RSI, RSI+MACD, grid and DCA "
-                    "strategies.")
+        description="Backtest the EMA+RSI, RSI+MACD, Bollinger, "
+                    "grid and DCA strategies.")
     parser.add_argument("--config", default="config.yaml")
     parser.add_argument("--symbol", default=None,
                         help="Single symbol (default: config symbol).")
@@ -2071,6 +2147,7 @@ def main():
     add_vwap_arguments(parser)
     add_portfolio_breaker_arguments(parser)
     add_dca_arguments(parser)
+    add_bollinger_arguments(parser)
     parser.add_argument("--alerts", action=argparse.BooleanOptionalAction,
                         default=None,
                         help="Emit trade alerts (JSON lines to stdout + "
@@ -2120,6 +2197,9 @@ def main():
         cfg, interval_candles=args.dca_interval_candles,
         amount_pct=args.dca_amount_pct,
         take_profit_pct=args.dca_take_profit_pct)
+    cfg = apply_bollinger_overrides(
+        cfg, period=args.bollinger_period,
+        num_std=args.bollinger_num_std)
     symbols = resolve_symbols(cfg, args.symbols, args.symbol)
     # Backtests only emit alerts with --alerts (their tables stay clean
     # otherwise); the config switch does not turn them on here.

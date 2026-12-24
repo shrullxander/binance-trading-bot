@@ -65,8 +65,8 @@ strategy:
     take_profit_mult: 3.0
 
   # VWAP entry filter (2026-12-19): when enabled, a BUY signal
-  # from the EMA / RSI + MACD variants only becomes an entry
-  # when the close clears the Volume-Weighted Average Price on
+  # from a signal variant (EMA / RSI + MACD / Bollinger) only
+  # becomes an entry when the close clears the Volume-Weighted Average Price on
   # the configured side — default at/above the rolling
   # 24-candle VWAP (a day on the 1h interval), so the
   # volume-weighted trend has to agree with the crossover
@@ -103,6 +103,25 @@ strategy:
     # SELL when RSI reaches this (momentum exhausted), as well as on
     # a bearish MACD crossover.
     rsi_overbought: 70
+
+  # Bollinger Bands mean-reversion variant (2026-12-23; python
+  # backtest.py --strategy bollinger / --compare). Middle band =
+  # period-candle SMA of closes; upper/lower sit num_std
+  # population standard deviations either side. BUY when the
+  # previous close was at/below the lower band and this close is
+  # back above it (the re-cross, not the first touch — a dip
+  # still falling through the band never buys); SELL when the
+  # close reaches the middle band (the mean is reached). Same
+  # stop-loss / take-profit / trailing stop / sizing / fees as
+  # the EMA variant, and the ATR exits, dynamic sizing and VWAP
+  # filter compose with it the same way. Backtest-only, like
+  # RSI + MACD / grid / DCA — paper/live still run EMA and the
+  # default backtest strategy stays ema, so adding this section
+  # changes no existing behaviour. --bollinger-period /
+  # --bollinger-num-std override these for one run.
+  bollinger:
+    period: 20
+    num_std: 2.0
 
   # Grid trading (python backtest.py --strategy grid / --compare).
   # Buys the dip: levels // 2 buy levels below the first candle's

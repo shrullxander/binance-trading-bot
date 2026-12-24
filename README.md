@@ -6,10 +6,11 @@ with virtual money, and — only if you explicitly enable it — **live trade**
 it with real orders.
 
 Strategy: **EMA fast/slow crossover with an RSI filter** (default),
-the **RSI + MACD** variant, the **grid** variant, or the **DCA**
-(dollar-cost averaging) variant — plus stop-loss, take-profit,
-per-trade position sizing and a max-daily-loss halt. Run all four
-on the same data with `backtest.py --compare`.
+the **RSI + MACD** variant, the **Bollinger Bands mean-reversion**
+variant, the **grid** variant, or the **DCA** (dollar-cost
+averaging) variant — plus stop-loss, take-profit, per-trade
+position sizing and a max-daily-loss halt. Run all five on the
+same data with `backtest.py --compare`.
 
 > ⚠️ **Risk warning — read this first.**
 > Trading cryptocurrency carries a substantial risk of loss and is not
@@ -41,6 +42,19 @@ on the same data with `backtest.py --compare`.
   `--dca-take-profit-pct` override `strategy.dca` for one run;
   also covered by `--compare`, the multi-symbol backtest and the
   portfolio breaker
+- **Bollinger Bands mean-reversion strategy**
+  (`--strategy bollinger`, backtest-only like RSI + MACD / grid /
+  DCA): middle band = 20-candle SMA of closes, upper/lower at
+  ±2 population standard deviations; BUY when the close re-crosses
+  back above the lower band after closing at/below it (the
+  re-cross, not the first touch — a dip still falling through
+  the band never buys), SELL when the close reaches the middle
+  band. Same stop-loss / take-profit / trailing stop / sizing /
+  fees as the EMA variant, and the ATR exits, dynamic sizing and
+  VWAP filter compose with it the same way;
+  `--bollinger-period` / `--bollinger-num-std` override
+  `strategy.bollinger` for one run; also covered by `--compare`,
+  the multi-symbol backtest and the portfolio breaker
 - **Parameter tuning** (`bot.py tune` / `tune.py`): grid-sweep EMA
   windows, RSI thresholds, MACD settings, stop-loss / take-profit
   and trailing-stop parameters over the same real klines and print
@@ -95,7 +109,8 @@ on the same data with `backtest.py --compare`.
   run; multi-symbol backtests then step all symbols together
   candle by candle so the combined equity is real
 - **VWAP entry filter** (`strategy.vwap`, off by default): a BUY
-  signal from the EMA / RSI + MACD variants only becomes an entry
+  signal from a signal variant (EMA / RSI + MACD / Bollinger)
+  only becomes an entry
   when the close clears the Volume-Weighted Average Price on the
   configured side — default at/above the rolling 24-candle VWAP
   (typical price weighted by candle volume), so the
@@ -160,6 +175,9 @@ python bot.py backtest --symbols BTCUSDT,ETHUSDT,SOLUSDT
 python backtest.py --symbols ETHUSDT,SOLUSDT --strategy rsi_macd
 # Run the RSI + MACD variant instead of the EMA default:
 python backtest.py --strategy rsi_macd
+# Bollinger mean-reversion variant (flags override config):
+python backtest.py --strategy bollinger
+python bot.py backtest --strategy bollinger --bollinger-period 20 --bollinger-num-std 2.0
 # DCA variant (fixed-amount scheduled buys; flags override config):
 python backtest.py --strategy dca
 python bot.py backtest --strategy dca --dca-interval-candles 168 --dca-amount-pct 5
@@ -748,6 +766,60 @@ checks. The full suite is 393 checks across 12 test files, all
 passing. The shipped config keeps the 2% threshold, so the
 numbers above are identical before and after the fix.)
 
+### Bollinger Bands mean-reversion variant (2026-12-23)
+
+`python backtest.py --strategy bollinger` vs the EMA default on
+the SAME fetched klines (real 1h klines from
+`data-api.binance.vision`, 11 Nov 12:00 → 23 Dec 02:00 UTC, 999
+closed candles per symbol, $1,000 per symbol, 0.1% taker fee,
+2% stop-loss / 4% take-profit, 1% trailing stop after +2%, 10%
+position size). Bollinger defaults: period 20, 2.0 population
+standard deviations; BUY on the close's re-cross above the lower
+band, SELL at the middle band. Each variant drops its own
+warm-up (Bollinger 977 candles traded from 12 Nov 10:00, EMA 971
+from 12 Nov 16:00), so buy & hold differs by a few candles.
+
+| Metric | BTC EMA | BTC Bollinger | ETH EMA | ETH Bollinger | SOL EMA | SOL Bollinger |
+|---|---:|---:|---:|---:|---:|---:|
+| **Final balance** | **$995.09 (−0.49%)** | **$974.23 (−2.58%)** | **$994.23 (−0.58%)** | **$980.50 (−1.95%)** | **$998.44 (−0.16%)** | **$971.39 (−2.86%)** |
+| Buy & hold | −33.85% | −35.39% | −23.86% | −25.24% | −27.57% | −28.90% |
+| Trades (W / L) | 10 (3 / 7) | 33 (14 / 19) | 10 (4 / 6) | 33 (15 / 18) | 10 (4 / 6) | 35 (13 / 22) |
+| Win rate / max DD | 30.0% / −1.09% | 42.4% / −2.58% | 40.0% / −0.81% | 45.5% / −2.03% | 40.0% / −0.61% | 37.1% / −2.99% |
+| Exits | 5 signal, 3 trailing, 2 stop | 18 stop, 9 signal, 6 trailing | 3 signal, 4 trailing, 3 stop | 16 stop, 11 signal, 6 trailing | 4 signal, 4 trailing, 2 stop | 20 stop, 9 signal, 6 trailing |
+
+**Read this plainly: Bollinger loses to the EMA default on all
+three symbols on this window, while still losing far less than
+buy & hold.** The mechanism is visible in the exit mix: in a
+six-week downtrend the lower band keeps getting re-crossed on
+the way down, and the shared 2% stop-loss — not the middle-band
+signal — ends most trades (18 of 33 on BTC, 20 of 35 on SOL)
+before any reversion to the mean completes. It trades ~3.3× as
+often as EMA, so fees and stop churn compound. That is the
+expected failure mode of mean reversion in a trending market,
+not a bug: the variant is doing what it says, and what it says
+does not suit this regime. Whether it earns its keep in a
+sideways window is untested — one downtrend window cannot say —
+so defaults are **unchanged** (EMA stays the default, paper/live
+still run EMA) and nothing here justifies live trading.
+
+(Also in this update: a fix for inverted fixed exits. Unusable
+`stop_loss_pct` / `take_profit_pct` values used to invert the
+exit levels silently: `stop_loss_pct: -2` put the stop above the
+entry and exited in profit labelled "stop-loss",
+`take_profit_pct: -4` (or `0`) put the target at/below the entry
+and exited at a loss labelled "take-profit", and
+`stop_loss_pct: 100`+ put the stop at/below zero where no candle
+could ever trigger it — no stop protection while the config
+reported one. `strategy.validate_fixed_exit_pcts` now refuses
+those values at startup in the backtester (signal strategies;
+grid/DCA never use the percents and are unaffected) and in
+paper/live `TraderState`. Unlike the trailing stop, `0` is not
+an "off" switch for these two. Covered, with the Bollinger
+variant, by the new `test_bollinger.py` — 50 checks. The full
+suite is 443 checks across 13 test files, all passing. The
+shipped config (2% / 4%) is valid, so the numbers above are
+identical before and after the fix.)
+
 ### Parameter tuning
 
 ```bash
@@ -1023,6 +1095,8 @@ IP whitelist if your IP is static. The bot never prints or logs your keys.
 | `strategy.rsi_macd.rsi_period` | `14` | RSI period (RSI+MACD variant) |
 | `strategy.rsi_macd.rsi_oversold` | `30` | BUY only when RSI is above this |
 | `strategy.rsi_macd.rsi_overbought` | `70` | SELL when RSI reaches this; BUY only below it |
+| `strategy.bollinger.period` | `20` | Bollinger SMA window in candles (Bollinger variant) |
+| `strategy.bollinger.num_std` | `2.0` | Bollinger band width in population standard deviations |
 | `strategy.grid.levels` | `10` | Total grid levels: `levels // 2` buy levels below the anchor price (the first candle's close), spaced `spacing_pct` apart |
 | `strategy.grid.spacing_pct` | `1.0` | Distance between adjacent grid levels, in percent; each filled level sells one spacing above its buy level |
 | `strategy.grid.capital_per_grid_pct` | `10.0` | % of the starting balance deployed per filled grid level |
@@ -1030,15 +1104,15 @@ IP whitelist if your IP is static. The bot never prints or logs your keys.
 | `strategy.dca.amount_pct` | `2.0` | % of the starting balance spent per DCA buy (fixed dollar amount; the last buy spends whatever cash remains) |
 | `strategy.dca.take_profit_pct` | `10.0` | Sell the whole stack this % above its blended average cost; `0` disables it (accumulate only) |
 | `strategy.dca.max_buys_per_cycle` | `0` | Cap on buys per DCA cycle; `0` = no cap |
-| `strategy.stop_loss_pct` | `2.0` | Exit at −2% from entry |
-| `strategy.take_profit_pct` | `4.0` | Exit at +4% from entry |
+| `strategy.stop_loss_pct` | `2.0` | Exit at −2% from entry (must be > 0 and < 100; unusable values refuse to start — see the 2026-12-23 fix) |
+| `strategy.take_profit_pct` | `4.0` | Exit at +4% from entry (must be positive; `0` is not an off switch) |
 | `strategy.trailing_stop_pct` | `1.0` | Trailing stop distance below the peak since entry; `0` disables it |
 | `strategy.trailing_activation_pct` | `2.0` | Trailing stop arms only after the price rises this far above entry |
 | `strategy.atr.enabled` | `false` | When `true`, the fixed `stop_loss_pct` / `take_profit_pct` are replaced by ATR-based levels (see below); `false` keeps the fixed exits |
 | `strategy.atr.period` | `14` | ATR period (candles) |
 | `strategy.atr.stop_mult` | `2.0` | Stop-loss sits this many ATRs below the entry |
 | `strategy.atr.take_profit_mult` | `3.0` | Take-profit sits this many ATRs above the entry |
-| `strategy.vwap.enabled` | `false` | When `true`, EMA / RSI + MACD BUY signals only become entries when the close clears the VWAP (see below); `false` keeps every signal |
+| `strategy.vwap.enabled` | `false` | When `true`, signal-variant (EMA / RSI + MACD / Bollinger) BUY signals only become entries when the close clears the VWAP (see below); `false` keeps every signal |
 | `strategy.vwap.mode` | `rolling` | `rolling` = last `period` candles; `session` = anchored at each UTC day's first candle |
 | `strategy.vwap.period` | `24` | Rolling VWAP window (candles) |
 | `strategy.vwap.side` | `above` | Entries only at/above the VWAP; `below` flips it (mean-reversion) |
@@ -1080,6 +1154,20 @@ IP whitelist if your IP is static. The bot never prints or logs your keys.
   reaches the overbought level (momentum exhausted), or when the price
   hits the stop-loss / take-profit.
 
+### Bollinger Bands mean reversion (`--strategy bollinger`)
+
+- **Buy** when the previous close was at/below the lower band
+  (20-candle SMA − 2 population standard deviations of closes)
+  and this close is back above it — the re-cross, not the first
+  touch, so a dip still falling through the band never buys. A
+  flat window (std 0, all bands equal) signals nothing.
+- **Sell** when the close reaches the middle band (the SMA): the
+  mean the trade bet on reverting to — or when the price hits
+  the stop-loss / take-profit / trailing stop, which on the
+  2026-12-23 downtrend window ended most trades first.
+  Backtest-only, like RSI + MACD / grid / DCA — paper/live still
+  run the EMA strategy.
+
 ### Grid (`--strategy grid`)
 
 - **Buy** when a candle's low touches an empty buy level below the
@@ -1117,7 +1205,7 @@ IP whitelist if your IP is static. The bot never prints or logs your keys.
   breaker still apply to new buys. Backtest-only, like the grid —
   paper/live still run the EMA strategy.
 
-Both signal variants share the same risk controls:
+The signal variants (EMA, RSI + MACD, Bollinger) share the same risk controls:
 
 - **Position size**: each buy uses `position_size_pct` of the available
   balance, so no single trade risks everything.
@@ -1191,8 +1279,8 @@ Both signal variants share the same risk controls:
   `--portfolio-breaker`).
 - **VWAP entry filter** (2026-12-19, off by default): with
   `strategy.vwap.enabled: true` (or `bot.py backtest --vwap` /
-  `backtest.py --vwap`), a BUY signal from the EMA / RSI + MACD
-  variants only becomes an entry when the candle's close clears
+  `backtest.py --vwap`), a BUY signal from a signal variant
+  (EMA / RSI + MACD / Bollinger) only becomes an entry when the candle's close clears
   the Volume-Weighted Average Price on the configured side —
   default at/above the rolling 24-candle VWAP (typical price
   (high+low+close)/3 weighted by candle volume), so the
@@ -1381,7 +1469,8 @@ list is identical to the pre-fix run — it only corrects the curve.)
 | `test_portfolio_breaker.py` | Offline tests for the portfolio max-drawdown circuit breaker + the position-size clamp fix (no keys/network) |
 | `test_dca.py` | Offline tests for the DCA strategy + the grid-levels invalid-input fix (no keys/network) |
 | `test_vwap.py` | Offline tests for the VWAP entry filter + the max-daily-loss zero-threshold fix (no keys/network) |
-| `strategy.py` | EMA + RSI and RSI + MACD indicators and signals |
+| `test_bollinger.py` | Offline tests for the Bollinger variant + the inverted fixed-exit fix (no keys/network) |
+| `strategy.py` | EMA + RSI, RSI + MACD and Bollinger indicators and signals, plus shared exit/sizing helpers |
 | `market.py` | Public Binance market-data helpers |
 | `config.yaml` | All strategy, risk and account settings |
 | `.env.example` | Template for API keys (copy to `.env`) |

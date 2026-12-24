@@ -35,10 +35,11 @@ import time
 from datetime import datetime, timezone
 
 from alerts import AlertSink, build_alert, resolve_alerts
-from backtest import (STRATEGIES, add_dca_arguments,
-                      add_dynamic_sizing_arguments,
+from backtest import (STRATEGIES, add_bollinger_arguments,
+                      add_dca_arguments, add_dynamic_sizing_arguments,
                       add_portfolio_breaker_arguments, add_vwap_arguments,
-                      apply_dca_overrides, apply_dynamic_sizing_overrides,
+                      apply_bollinger_overrides, apply_dca_overrides,
+                      apply_dynamic_sizing_overrides,
                       apply_portfolio_breaker_overrides,
                       apply_vwap_overrides, compare_backtests,
                       load_config, print_comparison, print_multi_symbol,
@@ -49,7 +50,8 @@ from report import run as report_run
 from strategy import (add_atr, add_indicators, add_signals, add_vwap,
                       atr_exit_levels, portfolio_breaker_from_config,
                       risk_based_position_fraction, trailing_stop_level,
-                      vwap_entry_allowed, vwap_params)
+                      validate_fixed_exit_pcts, vwap_entry_allowed,
+                      vwap_params)
 from tune import add_tune_arguments
 from tune import run_from_args as tune_run
 from walkforward import add_walkforward_arguments
@@ -79,8 +81,20 @@ class TraderState:
         # the backtester clamps the same way).
         self.pos_pct = min(
             max(float(cfg["risk"]["position_size_pct"]) / 100.0, 0.0), 1.0)
-        self.sl_pct = float(cfg["strategy"]["stop_loss_pct"]) / 100.0
-        self.tp_pct = float(cfg["strategy"]["take_profit_pct"]) / 100.0
+        # Refuse inverted fixed exits at startup (fixed
+        # 2026-12-23): a negative stop-loss put the stop above
+        # the entry (exit in profit labelled "stop-loss"), a
+        # negative/zero take-profit put the target at/below it
+        # (exit at a loss labelled "take-profit"), and a
+        # stop-loss >= 100% put the stop at/below zero where it
+        # could never trigger. See
+        # strategy.validate_fixed_exit_pcts; the backtester
+        # validates the same way for signal strategies.
+        _sl, _tp = validate_fixed_exit_pcts(
+            cfg["strategy"]["stop_loss_pct"],
+            cfg["strategy"]["take_profit_pct"])
+        self.sl_pct = _sl / 100.0
+        self.tp_pct = _tp / 100.0
         self.trailing_pct = float(
             cfg["strategy"].get("trailing_stop_pct", 0.0))
         self.trailing_activation_pct = float(
@@ -817,6 +831,7 @@ def main():
     add_vwap_arguments(p_back)
     add_portfolio_breaker_arguments(p_back)
     add_dca_arguments(p_back)
+    add_bollinger_arguments(p_back)
     p_back.add_argument("--alerts", action=argparse.BooleanOptionalAction,
                         default=None,
                         help="Emit trade alerts (JSON lines to stdout + "
@@ -933,6 +948,9 @@ def main():
             cfg, interval_candles=args.dca_interval_candles,
             amount_pct=args.dca_amount_pct,
             take_profit_pct=args.dca_take_profit_pct)
+        cfg = apply_bollinger_overrides(
+            cfg, period=args.bollinger_period,
+            num_std=args.bollinger_num_std)
         symbols = resolve_symbols(cfg, args.symbols, args.symbol)
         # Backtests only emit alerts with --alerts (their tables stay
         # clean otherwise); the config switch does not turn them on

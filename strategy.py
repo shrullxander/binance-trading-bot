@@ -21,7 +21,18 @@ trading and live trading.
    sells one spacing above its buy level. No indicators, no signals
    — the grid trades every touch of a level.
 
-4. DCA (see ``dca_params`` / ``dca_take_profit_level``; the engine
+4. Bollinger Bands mean reversion: buy a stretched dip only once
+   it starts reverting, sell when the mean is reached.
+   BUY  when the previous close was at/below the lower band
+        (middle - num_std * population std of the last ``period``
+        closes) and this close is back above it — the re-cross,
+        not the first touch, so a falling knife that keeps
+        closing under the band never buys.
+   SELL when the close reaches the middle band (the SMA): the
+        mean the trade bet on reverting to.
+   A flat window (std 0, all bands equal) signals nothing.
+
+5. DCA (see ``dca_params`` / ``dca_take_profit_level``; the engine
    lives in backtest.run_dca_backtest): dollar-cost averaging.
    Spend a fixed amount (``amount_pct`` of the starting balance)
    every ``interval_candles`` candles whatever the price, blending
@@ -59,7 +70,7 @@ if the stop is hit.
 
 VWAP entry filter (see ``compute_vwap`` / ``vwap_entry_allowed``):
 when the ``vwap`` section of the config is enabled, a BUY signal
-from either signal strategy (EMA, RSI + MACD) only becomes an
+from a signal strategy (EMA, RSI + MACD, Bollinger) only becomes an
 entry when the candle's close is on the configured side of the
 Volume-Weighted Average Price — by default at or above the
 rolling 24-candle VWAP (a day on the default 1h interval), i.e.
@@ -154,6 +165,46 @@ def atr_exit_levels(entry_price, atr, stop_mult, take_profit_mult):
     if stop_price <= 0:
         return None, None
     return (stop_price, entry_price + take_profit_mult * atr)
+
+
+def validate_fixed_exit_pcts(stop_loss_pct, take_profit_pct):
+    """Validated (stop_loss_pct, take_profit_pct) percents.
+
+    The fixed exits are ``entry * (1 - sl/100)`` and
+    ``entry * (1 + tp/100)``, so unusable percents invert them
+    (fixed 2026-12-23): a negative stop-loss put the stop ABOVE
+    the entry, so the first candle exited in profit labelled
+    "stop-loss"; a negative (or zero) take-profit put the target
+    at/below the entry, so the first candle exited at a loss
+    labelled "take-profit"; a stop-loss of 100% or more put the
+    stop at/below zero, where no candle low can ever trigger it
+    — no stop protection at all while the config reported one
+    (the same failure the ATR / trailing stops already guard).
+    Unlike the trailing stop / DCA take-profit, 0 is NOT a
+    documented "off" for these two, so it raises like the other
+    unusable values: a mistyped config should fail loudly at
+    startup (backtest, paper and live all call this), not trade
+    inverted exits. The grid and DCA never use these percents
+    and do not call this.
+    """
+    try:
+        stop_loss_pct = float(stop_loss_pct)
+        take_profit_pct = float(take_profit_pct)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"stop_loss_pct and take_profit_pct must be numbers, "
+            f"got stop_loss_pct={stop_loss_pct!r}, "
+            f"take_profit_pct={take_profit_pct!r}")
+    if not math.isfinite(stop_loss_pct) \
+            or not 0.0 < stop_loss_pct < 100.0:
+        raise ValueError(
+            f"stop_loss_pct must be > 0 and < 100 (a stop at or "
+            f"below zero can never trigger), got {stop_loss_pct!r}")
+    if not math.isfinite(take_profit_pct) or take_profit_pct <= 0:
+        raise ValueError(
+            f"take_profit_pct must be positive, "
+            f"got {take_profit_pct!r}")
+    return stop_loss_pct, take_profit_pct
 
 
 def risk_based_position_fraction(price, atr, risk_pct, stop_mult,
@@ -416,6 +467,118 @@ def add_rsi_macd_signals(df, rsi_oversold=30, rsi_overbought=70):
     in_band = (out["rsi"] > rsi_oversold) & (out["rsi"] < rsi_overbought)
     out.loc[bullish_cross & in_band, "signal"] = "BUY"
     out.loc[bearish_cross | (out["rsi"] >= rsi_overbought), "signal"] = "SELL"
+    return out
+
+
+def bollinger_params(cfg):
+    """Validated Bollinger parameters from ``strategy.bollinger``.
+
+    Returns (period, num_std). Absent section = the textbook
+    defaults (20-candle SMA, 2 standard deviations). Unusable
+    values raise ValueError naming the key, like ``dca_params`` /
+    ``vwap_params``: a period under 2 has no dispersion to
+    measure, and a non-positive ``num_std`` collapses or inverts
+    the bands (lower at/above the middle), which would signal on
+    nonsense instead of failing loudly.
+    """
+    section = ((cfg or {}).get("strategy", {}) or {}).get(
+        "bollinger", {}) or {}
+    period = section.get("period", 20)
+    if isinstance(period, bool) \
+            or not isinstance(period, (int, float)) \
+            or int(period) != period or period < 2:
+        raise ValueError(
+            f"bollinger period must be an integer >= 2, "
+            f"got {period!r}")
+    try:
+        num_std = float(section.get("num_std", 2.0))
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"bollinger num_std must be a number, "
+            f"got {section.get('num_std')!r}")
+    if not math.isfinite(num_std) or num_std <= 0:
+        raise ValueError(
+            f"bollinger num_std must be positive, got {num_std!r}")
+    return int(period), num_std
+
+
+def compute_bollinger_bands(close, period=20, num_std=2.0):
+    """Bollinger Bands of ``close``: middle / upper / lower / %B.
+
+    Middle is the ``period``-candle simple moving average; the
+    bands sit ``num_std`` POPULATION standard deviations
+    (ddof=0, Bollinger's original definition — pandas' rolling
+    std defaults to the sample std, ddof=1, which widens the
+    bands) either side of it. The first ``period - 1`` values
+    are NaN (the caller folds the period into the warm-up).
+    ``bb_percent_b`` is where the close sits inside the bands,
+    (close - lower) / (upper - lower): 0 at the lower band,
+    0.5 at the middle, 1 at the upper; NaN when the window is
+    flat (zero width), never a fabricated position.
+    """
+    if isinstance(period, bool) \
+            or not isinstance(period, (int, float)) \
+            or int(period) != period or period < 2:
+        raise ValueError(
+            f"bollinger period must be an integer >= 2, "
+            f"got {period!r}")
+    try:
+        num_std = float(num_std)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"bollinger num_std must be a number, got {num_std!r}")
+    if not math.isfinite(num_std) or num_std <= 0:
+        raise ValueError(
+            f"bollinger num_std must be positive, got {num_std!r}")
+    period = int(period)
+    middle = close.rolling(period, min_periods=period).mean()
+    std = close.rolling(period, min_periods=period).std(ddof=0)
+    upper = middle + num_std * std
+    lower = middle - num_std * std
+    width = (upper - lower).replace(0, float("nan"))
+    return pd.DataFrame(
+        {"bb_middle": middle, "bb_upper": upper, "bb_lower": lower,
+         "bb_percent_b": (close - lower) / width})
+
+
+def add_bollinger_indicators(df, period=20, num_std=2.0):
+    """Add bb_middle / bb_upper / bb_lower / bb_percent_b columns."""
+    out = df.copy()
+    bands = compute_bollinger_bands(out["close"], period, num_std)
+    for col in bands.columns:
+        out[col] = bands[col]
+    return out
+
+
+def add_bollinger_signals(df):
+    """Add a 'signal' column for the Bollinger mean-reversion variant.
+
+    BUY on the re-cross: the previous close was at/below the
+    previous lower band and this close is back above the lower
+    band (the dip is reverting, not still falling). SELL when
+    the close reaches the middle band — the mean is reached, so
+    the reversion the trade bet on is done; a BUY candle that
+    jumps straight to the middle in one candle is a SELL (no
+    reversion left to buy), because the SELL assignment runs
+    last. Both need a non-flat window (lower strictly below
+    middle): with std 0 every band equals the price and any
+    one-tick uptick would otherwise read as a re-cross.
+    """
+    out = df.copy()
+    out["signal"] = "HOLD"
+    prev_close = out["close"].shift(1)
+    prev_lower = out["bb_lower"].shift(1)
+    prev_middle = out["bb_middle"].shift(1)
+    re_cross = (
+        (prev_close <= prev_lower)
+        & (out["close"] > out["bb_lower"])
+        & (prev_lower < prev_middle)
+        & (out["bb_lower"] < out["bb_middle"]))
+    mean_reached = (
+        (out["close"] >= out["bb_middle"])
+        & (out["bb_lower"] < out["bb_middle"]))
+    out.loc[re_cross, "signal"] = "BUY"
+    out.loc[mean_reached, "signal"] = "SELL"
     return out
 
 
