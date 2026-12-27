@@ -7,9 +7,10 @@ it with real orders.
 
 Strategy: **EMA fast/slow crossover with an RSI filter** (default),
 the **RSI + MACD** variant, the **Bollinger Bands mean-reversion**
-variant, the **grid** variant, or the **DCA** (dollar-cost
-averaging) variant — plus stop-loss, take-profit, per-trade
-position sizing and a max-daily-loss halt. Run all five on the
+variant, the **Ichimoku Cloud** variant, the **grid** variant,
+or the **DCA** (dollar-cost averaging) variant — plus stop-loss,
+take-profit, per-trade position sizing and a max-daily-loss
+halt. Run all six on the
 same data with `backtest.py --compare`.
 
 > ⚠️ **Risk warning — read this first.**
@@ -55,6 +56,23 @@ same data with `backtest.py --compare`.
   `--bollinger-period` / `--bollinger-num-std` override
   `strategy.bollinger` for one run; also covered by `--compare`,
   the multi-symbol backtest and the portfolio breaker
+- **Ichimoku Cloud strategy** (`--strategy ichimoku`,
+  backtest-only like RSI + MACD / Bollinger / grid / DCA):
+  Tenkan-sen (9) / Kijun-sen (26) rolling midpoints, Senkou
+  Span A/B (52) displaced 26 candles forward as the cloud,
+  Chikou confirmation against the close 26 candles ago; BUY
+  on a Tenkan/Kijun cross up or a close crossing above the
+  cloud top, only with the close above the cloud and Chikou
+  confirming (crosses inside/below the cloud never buy),
+  SELL on a bearish cross or a close below the cloud bottom.
+  Same stop-loss / take-profit / trailing stop / sizing /
+  fees as the EMA variant, and the ATR exits, dynamic sizing
+  and VWAP filter compose with it the same way;
+  `--ichimoku-tenkan-period` / `--ichimoku-kijun-period` /
+  `--ichimoku-senkou-b-period` / `--ichimoku-displacement`
+  override `strategy.ichimoku` for one run; also covered by
+  `--compare`, the multi-symbol backtest and the portfolio
+  breaker
 - **Parameter tuning** (`bot.py tune` / `tune.py`): grid-sweep EMA
   windows, RSI thresholds, MACD settings, stop-loss / take-profit
   and trailing-stop parameters over the same real klines and print
@@ -109,9 +127,8 @@ same data with `backtest.py --compare`.
   run; multi-symbol backtests then step all symbols together
   candle by candle so the combined equity is real
 - **VWAP entry filter** (`strategy.vwap`, off by default): a BUY
-  signal from a signal variant (EMA / RSI + MACD / Bollinger)
-  only becomes an entry
-  when the close clears the Volume-Weighted Average Price on the
+  signal from a signal variant (EMA / RSI + MACD / Bollinger /
+  Ichimoku) only becomes an entry when the close clears the Volume-Weighted Average Price on the
   configured side — default at/above the rolling 24-candle VWAP
   (typical price weighted by candle volume), so the
   volume-weighted trend has to agree with the crossover;
@@ -178,6 +195,9 @@ python backtest.py --strategy rsi_macd
 # Bollinger mean-reversion variant (flags override config):
 python backtest.py --strategy bollinger
 python bot.py backtest --strategy bollinger --bollinger-period 20 --bollinger-num-std 2.0
+# Ichimoku Cloud variant (flags override config):
+python backtest.py --strategy ichimoku
+python bot.py backtest --strategy ichimoku --ichimoku-tenkan-period 9 --ichimoku-kijun-period 26
 # DCA variant (fixed-amount scheduled buys; flags override config):
 python backtest.py --strategy dca
 python bot.py backtest --strategy dca --dca-interval-candles 168 --dca-amount-pct 5
@@ -820,6 +840,62 @@ suite is 443 checks across 13 test files, all passing. The
 shipped config (2% / 4%) is valid, so the numbers above are
 identical before and after the fix.)
 
+### Ichimoku Cloud variant (2026-12-27)
+
+`python backtest.py --strategy ichimoku` vs the EMA default on
+the SAME fetched klines (real 1h klines from
+`data-api.binance.vision`, 15 Nov 12:00 → 27 Dec 02:00 UTC, 999
+closed candles per symbol, $1,000 per symbol, 0.1% taker fee,
+2% stop-loss / 4% take-profit, 1% trailing stop after +2%, 10%
+position size). Ichimoku defaults: Tenkan 9 / Kijun 26 / Senkou
+B 52, displacement 26; BUY on a Tenkan/Kijun cross up or a
+cloud breakout, only above the cloud with Chikou confirmation,
+SELL on a bearish cross or below the cloud bottom. Each
+variant drops its own warm-up (Ichimoku 919 candles traded from
+18 Nov 20:00, EMA 971 from 16 Nov 16:00), so buy & hold differs
+by the ~2 days Ichimoku spends warming up.
+
+| Metric | BTC EMA | BTC Ichimoku | ETH EMA | ETH Ichimoku | SOL EMA | SOL Ichimoku |
+|---|---:|---:|---:|---:|---:|---:|
+| **Final balance** | **$994.92 (−0.51%)** | **$996.40 (−0.36%)** | **$992.78 (−0.72%)** | **$1,002.78 (+0.28%)** | **$998.38 (−0.16%)** | **$997.24 (−0.28%)** |
+| Buy & hold | −24.19% | −21.41% | −13.79% | −10.12% | −16.56% | −18.48% |
+| Trades (W / L) | 11 (3 / 8) | 10 (5 / 5) | 12 (4 / 8) | 16 (8 / 8) | 10 (4 / 6) | 16 (9 / 7) |
+| Win rate / max DD | 27.3% / −1.01% | 50.0% / −0.87% | 33.3% / −0.87% | 50.0% / −0.56% | 40.0% / −0.60% | 56.3% / −0.58% |
+| Exits | 6 signal, 3 trailing, 2 stop | 5 trailing, 4 stop, 1 signal | 4 stop, 4 trailing, 3 signal, 1 close-at-end | 8 trailing, 5 signal, 3 stop | 4 trailing, 4 signal, 2 stop | 9 trailing, 6 stop, 1 signal |
+
+**Read this plainly: Ichimoku loses less than the EMA default
+in aggregate on this window (−0.12% vs −0.46% on the combined
+$3,000) and ETH is the only positive cell (+0.28%) — but it
+still loses money overall, and part of the edge is a warm-up
+artifact.** Ichimoku's 80-candle warm-up skips the first ~2
+days, where EMA took several of its early losses; the
+buy-and-hold columns show the traded windows are not identical.
+The exit mix is the other honest signal: the shared trailing
+stop / stop-loss end 35 of Ichimoku's 42 trades, so what is
+really being measured is mostly "cloud-filtered entries +
+the same exits", not the cloud exit itself. One six-week
+downtrend window cannot say whether the cloud filter earns its
+keep in a trending-up or sideways market, so defaults are
+**unchanged** (EMA stays the default, paper/live still run EMA)
+and nothing here justifies live trading.
+
+(Also in this update: a fix for an unusable `risk.fee_pct`. The
+fee was never validated, and every engine applies it as
+`qty = spend / (price * (1 + fee))` on entry and
+`proceeds = qty * price * (1 - fee)` on exit — so
+`fee_pct: -10` bought more than the spend paid for and sold
+above market value, a backtest printing profit from a typo;
+`fee_pct: 100`+ made exit proceeds zero or negative; NaN/inf
+poisoned every balance. `strategy.validate_fee_pct` now
+refuses those values at startup in every backtest engine
+(signal, grid, DCA, joint multi-symbol) and in paper/live
+`TraderState`. `0` stays valid — a fee-free run is a legitimate
+what-if. Covered, with the Ichimoku variant, by the new
+`test_ichimoku.py` — 59 checks. The full suite is 502 checks
+across 14 test files, all passing. The shipped config (0.1%)
+is valid, so the numbers above are identical before and after
+the fix.)
+
 ### Parameter tuning
 
 ```bash
@@ -1097,6 +1173,10 @@ IP whitelist if your IP is static. The bot never prints or logs your keys.
 | `strategy.rsi_macd.rsi_overbought` | `70` | SELL when RSI reaches this; BUY only below it |
 | `strategy.bollinger.period` | `20` | Bollinger SMA window in candles (Bollinger variant) |
 | `strategy.bollinger.num_std` | `2.0` | Bollinger band width in population standard deviations |
+| `strategy.ichimoku.tenkan_period` | `9` | Tenkan-sen midpoint window in candles (Ichimoku variant; windows must nest: tenkan < kijun < senkou_b) |
+| `strategy.ichimoku.kijun_period` | `26` | Kijun-sen midpoint window in candles |
+| `strategy.ichimoku.senkou_b_period` | `52` | Senkou Span B midpoint window in candles |
+| `strategy.ichimoku.displacement` | `26` | Senkou spans plotted this many candles forward; Chikou confirmation looks this many candles back |
 | `strategy.grid.levels` | `10` | Total grid levels: `levels // 2` buy levels below the anchor price (the first candle's close), spaced `spacing_pct` apart |
 | `strategy.grid.spacing_pct` | `1.0` | Distance between adjacent grid levels, in percent; each filled level sells one spacing above its buy level |
 | `strategy.grid.capital_per_grid_pct` | `10.0` | % of the starting balance deployed per filled grid level |
@@ -1112,7 +1192,7 @@ IP whitelist if your IP is static. The bot never prints or logs your keys.
 | `strategy.atr.period` | `14` | ATR period (candles) |
 | `strategy.atr.stop_mult` | `2.0` | Stop-loss sits this many ATRs below the entry |
 | `strategy.atr.take_profit_mult` | `3.0` | Take-profit sits this many ATRs above the entry |
-| `strategy.vwap.enabled` | `false` | When `true`, signal-variant (EMA / RSI + MACD / Bollinger) BUY signals only become entries when the close clears the VWAP (see below); `false` keeps every signal |
+| `strategy.vwap.enabled` | `false` | When `true`, signal-variant (EMA / RSI + MACD / Bollinger / Ichimoku) BUY signals only become entries when the close clears the VWAP (see below); `false` keeps every signal |
 | `strategy.vwap.mode` | `rolling` | `rolling` = last `period` candles; `session` = anchored at each UTC day's first candle |
 | `strategy.vwap.period` | `24` | Rolling VWAP window (candles) |
 | `strategy.vwap.side` | `above` | Entries only at/above the VWAP; `below` flips it (mean-reversion) |
@@ -1125,7 +1205,7 @@ IP whitelist if your IP is static. The bot never prints or logs your keys.
 | `risk.portfolio_breaker.enabled` | `false` | When `true`, halt ALL symbols (close every position, no new entries) at the drawdown below; `false` keeps trading (see below) |
 | `risk.portfolio_breaker.max_drawdown_pct` | `10.0` | Combined-equity drawdown from peak that trips the breaker; `0`/invalid disables it |
 | `risk.max_daily_loss_pct` | `2.0` | Halt new trades for the day past this loss; `0`/negative disables the halt |
-| `risk.fee_pct` | `0.1` | Taker fee applied in simulations |
+| `risk.fee_pct` | `0.1` | Taker fee applied in simulations (must be >= 0 and < 100; unusable values refuse to start — see the 2026-12-27 fix) |
 | `account.starting_balance_usdt` | `1000.0` | Virtual / backtest starting cash |
 | `binance.base_url` | `https://data-api.binance.vision` | Public market-data endpoint |
 | `binance.testnet` | `true` | Live mode uses the Spot Testnet |
@@ -1168,6 +1248,29 @@ IP whitelist if your IP is static. The bot never prints or logs your keys.
   Backtest-only, like RSI + MACD / grid / DCA — paper/live still
   run the EMA strategy.
 
+### Ichimoku Cloud (`--strategy ichimoku`)
+
+- **Lines**: Tenkan-sen = midpoint of the highest high / lowest
+  low over 9 candles, Kijun-sen the same over 26; Senkou Span A
+  = the Tenkan/Kijun midpoint and Span B the 52-candle
+  midpoint, both displaced 26 candles **forward** — the cloud
+  on a candle was computed 26 candles earlier, so it is known
+  in advance and there is no look-ahead. Chikou Span is the
+  close plotted 26 candles back; as a confirmation it reads
+  "close above the close 26 candles ago".
+- **Buy** on a Tenkan/Kijun cross up, or on the close crossing
+  above the cloud top while Tenkan is already above Kijun —
+  either way only with the close **above the cloud top** and
+  Chikou confirming. Crosses inside or below the cloud (the
+  classic neutral/weak signals) never buy.
+- **Sell** on a Tenkan/Kijun cross down or the close crossing
+  below the cloud bottom — or when the price hits the
+  stop-loss / take-profit / trailing stop, which on the
+  2026-12-27 window ended most trades first. Backtest-only,
+  like RSI + MACD / Bollinger / grid / DCA — paper/live still
+  run the EMA strategy. Its warm-up is the longest here
+  (52 + 26 + 2 = 80 candles before the first traded candle).
+
 ### Grid (`--strategy grid`)
 
 - **Buy** when a candle's low touches an empty buy level below the
@@ -1205,7 +1308,7 @@ IP whitelist if your IP is static. The bot never prints or logs your keys.
   breaker still apply to new buys. Backtest-only, like the grid —
   paper/live still run the EMA strategy.
 
-The signal variants (EMA, RSI + MACD, Bollinger) share the same risk controls:
+The signal variants (EMA, RSI + MACD, Bollinger, Ichimoku) share the same risk controls:
 
 - **Position size**: each buy uses `position_size_pct` of the available
   balance, so no single trade risks everything.
@@ -1280,7 +1383,8 @@ The signal variants (EMA, RSI + MACD, Bollinger) share the same risk controls:
 - **VWAP entry filter** (2026-12-19, off by default): with
   `strategy.vwap.enabled: true` (or `bot.py backtest --vwap` /
   `backtest.py --vwap`), a BUY signal from a signal variant
-  (EMA / RSI + MACD / Bollinger) only becomes an entry when the candle's close clears
+  (EMA / RSI + MACD / Bollinger / Ichimoku) only becomes an
+  entry when the candle's close clears
   the Volume-Weighted Average Price on the configured side —
   default at/above the rolling 24-candle VWAP (typical price
   (high+low+close)/3 weighted by candle volume), so the
@@ -1470,7 +1574,8 @@ list is identical to the pre-fix run — it only corrects the curve.)
 | `test_dca.py` | Offline tests for the DCA strategy + the grid-levels invalid-input fix (no keys/network) |
 | `test_vwap.py` | Offline tests for the VWAP entry filter + the max-daily-loss zero-threshold fix (no keys/network) |
 | `test_bollinger.py` | Offline tests for the Bollinger variant + the inverted fixed-exit fix (no keys/network) |
-| `strategy.py` | EMA + RSI, RSI + MACD and Bollinger indicators and signals, plus shared exit/sizing helpers |
+| `test_ichimoku.py` | Offline tests for the Ichimoku variant + the unusable-fee fix (no keys/network) |
+| `strategy.py` | EMA + RSI, RSI + MACD, Bollinger and Ichimoku indicators and signals, plus shared exit/sizing helpers |
 | `market.py` | Public Binance market-data helpers |
 | `config.yaml` | All strategy, risk and account settings |
 | `.env.example` | Template for API keys (copy to `.env`) |

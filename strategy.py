@@ -32,7 +32,29 @@ trading and live trading.
         mean the trade bet on reverting to.
    A flat window (std 0, all bands equal) signals nothing.
 
-5. DCA (see ``dca_params`` / ``dca_take_profit_level``; the engine
+5. Ichimoku Cloud (Kinko Hyo): trend-following with the cloud
+   as support/resistance. Tenkan-sen is the midpoint of the
+   highest high / lowest low over ``tenkan_period`` (9) candles,
+   Kijun-sen the same over ``kijun_period`` (26); Senkou Span A
+   is the Tenkan/Kijun midpoint and Span B the
+   ``senkou_b_period`` (52) midpoint, both displaced
+   ``displacement`` (26) candles FORWARD — the cloud value on a
+   candle was computed ``displacement`` candles earlier, so it
+   is known at that candle with no look-ahead. Chikou Span is
+   the close plotted ``displacement`` candles BACK; as a
+   confirmation it reads "current close above the close
+   ``displacement`` candles ago".
+   BUY  on a bullish Tenkan/Kijun cross, or on the close
+        crossing above the cloud top while Tenkan is already
+        above Kijun — either way only with the close above
+        the cloud top AND Chikou confirmation, so crosses
+        inside/below the cloud (the classic weak/neutral
+        signals) never buy.
+   SELL on a bearish Tenkan/Kijun cross, or on the close
+        crossing below the cloud bottom.
+   Backtest-only, like Bollinger — paper/live still run EMA.
+
+6. DCA (see ``dca_params`` / ``dca_take_profit_level``; the engine
    lives in backtest.run_dca_backtest): dollar-cost averaging.
    Spend a fixed amount (``amount_pct`` of the starting balance)
    every ``interval_candles`` candles whatever the price, blending
@@ -70,7 +92,8 @@ if the stop is hit.
 
 VWAP entry filter (see ``compute_vwap`` / ``vwap_entry_allowed``):
 when the ``vwap`` section of the config is enabled, a BUY signal
-from a signal strategy (EMA, RSI + MACD, Bollinger) only becomes an
+from a signal strategy (EMA, RSI + MACD, Bollinger, Ichimoku)
+only becomes an
 entry when the candle's close is on the configured side of the
 Volume-Weighted Average Price — by default at or above the
 rolling 24-candle VWAP (a day on the default 1h interval), i.e.
@@ -205,6 +228,37 @@ def validate_fixed_exit_pcts(stop_loss_pct, take_profit_pct):
             f"take_profit_pct must be positive, "
             f"got {take_profit_pct!r}")
     return stop_loss_pct, take_profit_pct
+
+
+def validate_fee_pct(fee_pct):
+    """Validated taker-fee percent (``risk.fee_pct``).
+
+    Every engine applies the fee as ``qty = spend / (price *
+    (1 + fee))`` on entry and ``proceeds = qty * price *
+    (1 - fee)`` on exit, so an unusable percent fabricates or
+    destroys money instead of charging a fee (fixed
+    2026-12-27): a negative fee (``fee_pct: -10``) bought MORE
+    than the spend paid for and sold for MORE than the market
+    value — a backtest that prints profit from a typo — a fee
+    of 100% or more made exit proceeds zero/negative (and at
+    exactly -100 the entry division is by zero), and NaN/inf
+    poisoned every balance it touched. 0 stays valid (a
+    fee-free run is a legitimate what-if, unlike the fixed
+    exits where 0 is not an "off"). Refuse the rest loudly at
+    startup, in every backtest engine and in paper/live state,
+    like ``validate_fixed_exit_pcts``.
+    """
+    try:
+        fee_pct = float(fee_pct)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"fee_pct must be a number, got {fee_pct!r}")
+    if not math.isfinite(fee_pct) or not 0.0 <= fee_pct < 100.0:
+        raise ValueError(
+            f"fee_pct must be >= 0 and < 100 (a negative fee "
+            f"fabricates profit; 100% or more makes exit "
+            f"proceeds zero or negative), got {fee_pct!r}")
+    return fee_pct
 
 
 def risk_based_position_fraction(price, atr, risk_pct, stop_mult,
@@ -579,6 +633,174 @@ def add_bollinger_signals(df):
         & (out["bb_lower"] < out["bb_middle"]))
     out.loc[re_cross, "signal"] = "BUY"
     out.loc[mean_reached, "signal"] = "SELL"
+    return out
+
+
+def _validate_ichimoku_periods(tenkan_period, kijun_period,
+                               senkou_b_period, displacement):
+    """Validated (tenkan, kijun, senkou_b, displacement) ints.
+
+    The windows must nest (tenkan < kijun < senkou_b): equal or
+    inverted windows make the Tenkan/Kijun cross and the cloud
+    meaningless — Tenkan at/above the Kijun window is no longer
+    the faster line — so they raise instead of signalling on
+    nonsense, like the other parameter validators here.
+    """
+    values = (("tenkan_period", tenkan_period, 2),
+              ("kijun_period", kijun_period, 2),
+              ("senkou_b_period", senkou_b_period, 2),
+              ("displacement", displacement, 1))
+    out = []
+    for name, value, minimum in values:
+        if isinstance(value, bool) \
+                or not isinstance(value, (int, float)) \
+                or int(value) != value or value < minimum:
+            raise ValueError(
+                f"ichimoku {name} must be an integer >= {minimum}, "
+                f"got {value!r}")
+        out.append(int(value))
+    tenkan_period, kijun_period, senkou_b_period, displacement = out
+    if not tenkan_period < kijun_period < senkou_b_period:
+        raise ValueError(
+            f"ichimoku periods must nest (tenkan_period < "
+            f"kijun_period < senkou_b_period), got "
+            f"{tenkan_period} / {kijun_period} / {senkou_b_period}")
+    return tenkan_period, kijun_period, senkou_b_period, displacement
+
+
+def ichimoku_params(cfg):
+    """Validated Ichimoku parameters from ``strategy.ichimoku``.
+
+    Returns (tenkan_period, kijun_period, senkou_b_period,
+    displacement). Absent section = the textbook 9 / 26 / 52 /
+    26. Unusable values raise ValueError naming the key, like
+    ``bollinger_params`` / ``dca_params``.
+    """
+    section = ((cfg or {}).get("strategy", {}) or {}).get(
+        "ichimoku", {}) or {}
+    return _validate_ichimoku_periods(
+        section.get("tenkan_period", 9),
+        section.get("kijun_period", 26),
+        section.get("senkou_b_period", 52),
+        section.get("displacement", 26))
+
+
+def compute_ichimoku(high, low, close, tenkan_period=9,
+                     kijun_period=26, senkou_b_period=52,
+                     displacement=26):
+    """Ichimoku Cloud lines aligned to the candle they apply to.
+
+    Tenkan-sen / Kijun-sen are rolling midpoints — (highest
+    high + lowest low) / 2 over the last ``tenkan_period`` /
+    ``kijun_period`` candles. Senkou Span A is the Tenkan/Kijun
+    midpoint and Span B the ``senkou_b_period`` midpoint; both
+    are shifted ``displacement`` candles forward, so the value
+    on candle i was computed from data up to candle
+    i - displacement and is genuinely known at candle i (the
+    cloud is the one part of Ichimoku that is plotted ahead,
+    which is exactly why it can act as support/resistance
+    without look-ahead). ``ichimoku_cloud_top`` / ``_bottom``
+    are the max/min of the two spans — the cloud's edges,
+    whichever span is on top. ``ichimoku_chikou`` holds the
+    current close: the Chikou Span value, which a chart plots
+    ``displacement`` candles back; storing it unshifted keeps
+    every column free of future data, and the confirmation
+    test compares it against the close ``displacement``
+    candles ago. Warm-up NaNs: Tenkan from candle
+    tenkan-1, Kijun from kijun-1, the full cloud only from
+    senkou_b-1+displacement (77 with the defaults) — the
+    caller folds that into the warm-up.
+    """
+    (tenkan_period, kijun_period, senkou_b_period,
+     displacement) = _validate_ichimoku_periods(
+        tenkan_period, kijun_period, senkou_b_period, displacement)
+
+    def midpoint(period):
+        highest = high.rolling(period, min_periods=period).max()
+        lowest = low.rolling(period, min_periods=period).min()
+        return (highest + lowest) / 2.0
+
+    tenkan = midpoint(tenkan_period)
+    kijun = midpoint(kijun_period)
+    senkou_a = ((tenkan + kijun) / 2.0).shift(displacement)
+    senkou_b = midpoint(senkou_b_period).shift(displacement)
+    return pd.DataFrame({
+        "ichimoku_tenkan": tenkan,
+        "ichimoku_kijun": kijun,
+        "ichimoku_senkou_a": senkou_a,
+        "ichimoku_senkou_b": senkou_b,
+        # NaN until BOTH spans exist (a bare max/min would skip
+        # the missing Span B and present Span A alone as a
+        # one-edged "cloud" for displacement candles).
+        "ichimoku_cloud_top": pd.concat(
+            [senkou_a, senkou_b], axis=1).max(axis=1).where(
+                senkou_a.notna() & senkou_b.notna()),
+        "ichimoku_cloud_bottom": pd.concat(
+            [senkou_a, senkou_b], axis=1).min(axis=1).where(
+                senkou_a.notna() & senkou_b.notna()),
+        "ichimoku_chikou": close,
+    })
+
+
+def add_ichimoku_indicators(df, tenkan_period=9, kijun_period=26,
+                            senkou_b_period=52, displacement=26):
+    """Add the ichimoku_* columns to a candle DataFrame."""
+    out = df.copy()
+    lines = compute_ichimoku(
+        out["high"], out["low"], out["close"], tenkan_period,
+        kijun_period, senkou_b_period, displacement)
+    for col in lines.columns:
+        out[col] = lines[col]
+    return out
+
+
+def add_ichimoku_signals(df, displacement=26):
+    """Add a 'signal' column for the Ichimoku Cloud variant.
+
+    BUY needs a bullish trigger — a Tenkan/Kijun cross up, or
+    the close crossing above the cloud top while Tenkan is
+    already above Kijun (a cloud breakout after a cross that
+    happened inside the cloud) — AND both confirmations: the
+    close above the cloud top (the strong-bullish location;
+    crosses inside or below the cloud are the classic
+    neutral/weak signals and never buy) and Chikou
+    confirmation (the close above the close ``displacement``
+    candles ago, i.e. the Chikou Span clear of the price it
+    is plotted against). SELL on a bearish Tenkan/Kijun cross
+    or the close crossing below the cloud bottom; a candle
+    that somehow triggers both is a SELL, because the SELL
+    assignment runs last (like the Bollinger variant). NaN
+    warm-up values compare False throughout, so nothing
+    signals before the cloud exists.
+    """
+    if isinstance(displacement, bool) \
+            or not isinstance(displacement, (int, float)) \
+            or int(displacement) != displacement or displacement < 1:
+        raise ValueError(
+            f"ichimoku displacement must be a positive integer, "
+            f"got {displacement!r}")
+    displacement = int(displacement)
+    out = df.copy()
+    out["signal"] = "HOLD"
+    tenkan = out["ichimoku_tenkan"]
+    kijun = out["ichimoku_kijun"]
+    cloud_top = out["ichimoku_cloud_top"]
+    cloud_bottom = out["ichimoku_cloud_bottom"]
+    tk_cross_up = (tenkan > kijun) \
+        & (tenkan.shift(1) <= kijun.shift(1))
+    tk_cross_down = (tenkan < kijun) \
+        & (tenkan.shift(1) >= kijun.shift(1))
+    cloud_breakout = (out["close"].shift(1) <= cloud_top.shift(1)) \
+        & (out["close"] > cloud_top) & (tenkan > kijun)
+    cloud_breakdown = \
+        (out["close"].shift(1) >= cloud_bottom.shift(1)) \
+        & (out["close"] < cloud_bottom)
+    chikou_ok = out["close"] > out["close"].shift(displacement)
+    buy = (tk_cross_up | cloud_breakout) \
+        & (out["close"] > cloud_top) & chikou_ok
+    sell = tk_cross_down | cloud_breakdown
+    out.loc[buy, "signal"] = "BUY"
+    out.loc[sell, "signal"] = "SELL"
     return out
 
 

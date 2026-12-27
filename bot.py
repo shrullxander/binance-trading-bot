@@ -37,8 +37,10 @@ from datetime import datetime, timezone
 from alerts import AlertSink, build_alert, resolve_alerts
 from backtest import (STRATEGIES, add_bollinger_arguments,
                       add_dca_arguments, add_dynamic_sizing_arguments,
+                      add_ichimoku_arguments,
                       add_portfolio_breaker_arguments, add_vwap_arguments,
                       apply_bollinger_overrides, apply_dca_overrides,
+                      apply_ichimoku_overrides,
                       apply_dynamic_sizing_overrides,
                       apply_portfolio_breaker_overrides,
                       apply_vwap_overrides, compare_backtests,
@@ -50,7 +52,8 @@ from report import run as report_run
 from strategy import (add_atr, add_indicators, add_signals, add_vwap,
                       atr_exit_levels, portfolio_breaker_from_config,
                       risk_based_position_fraction, trailing_stop_level,
-                      validate_fixed_exit_pcts, vwap_entry_allowed,
+                      validate_fee_pct, validate_fixed_exit_pcts,
+                      vwap_entry_allowed,
                       vwap_params)
 from tune import add_tune_arguments
 from tune import run_from_args as tune_run
@@ -72,7 +75,14 @@ class TraderState:
         self.qty = 0.0
         self.entry_price = 0.0
         self.entry_time = None
-        self.fee = float(cfg["risk"].get("fee_pct", 0.1)) / 100.0
+        # Refuse an unusable fee at startup (fixed 2026-12-27): a
+        # negative fee_pct bought more than the spend paid for
+        # and sold above market value (fabricated profit), and
+        # 100%+ made exit proceeds zero/negative. See
+        # strategy.validate_fee_pct; every backtest engine
+        # validates the same way.
+        self.fee = validate_fee_pct(
+            cfg["risk"].get("fee_pct", 0.1)) / 100.0
         # Clamp to [0, 100%]: position_size_pct above 100 used to
         # spend more than the available balance (paper cash went
         # negative; a live order would exceed the free USDT) —
@@ -832,6 +842,7 @@ def main():
     add_portfolio_breaker_arguments(p_back)
     add_dca_arguments(p_back)
     add_bollinger_arguments(p_back)
+    add_ichimoku_arguments(p_back)
     p_back.add_argument("--alerts", action=argparse.BooleanOptionalAction,
                         default=None,
                         help="Emit trade alerts (JSON lines to stdout + "
@@ -951,6 +962,11 @@ def main():
         cfg = apply_bollinger_overrides(
             cfg, period=args.bollinger_period,
             num_std=args.bollinger_num_std)
+        cfg = apply_ichimoku_overrides(
+            cfg, tenkan_period=args.ichimoku_tenkan_period,
+            kijun_period=args.ichimoku_kijun_period,
+            senkou_b_period=args.ichimoku_senkou_b_period,
+            displacement=args.ichimoku_displacement)
         symbols = resolve_symbols(cfg, args.symbols, args.symbol)
         # Backtests only emit alerts with --alerts (their tables stay
         # clean otherwise); the config switch does not turn them on

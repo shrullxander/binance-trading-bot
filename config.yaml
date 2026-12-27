@@ -65,8 +65,9 @@ strategy:
     take_profit_mult: 3.0
 
   # VWAP entry filter (2026-12-19): when enabled, a BUY signal
-  # from a signal variant (EMA / RSI + MACD / Bollinger) only
-  # becomes an entry when the close clears the Volume-Weighted Average Price on
+  # from a signal variant (EMA / RSI + MACD / Bollinger /
+  # Ichimoku) only becomes an entry when the close clears the
+  # Volume-Weighted Average Price on
   # the configured side — default at/above the rolling
   # 24-candle VWAP (a day on the 1h interval), so the
   # volume-weighted trend has to agree with the crossover
@@ -122,6 +123,35 @@ strategy:
   bollinger:
     period: 20
     num_std: 2.0
+
+  # Ichimoku Cloud variant (2026-12-27; python backtest.py
+  # --strategy ichimoku / --compare). Tenkan-sen = midpoint of
+  # the highest high / lowest low over tenkan_period candles,
+  # Kijun-sen the same over kijun_period; Senkou Span A =
+  # Tenkan/Kijun midpoint, Span B = senkou_b_period midpoint,
+  # both displaced `displacement` candles forward (the cloud on
+  # a candle was computed that many candles earlier — known in
+  # advance, no look-ahead); Chikou = the close plotted
+  # `displacement` candles back. BUY on a Tenkan/Kijun cross up
+  # or a close crossing above the cloud top (Tenkan already
+  # above Kijun), only with the close above the cloud AND
+  # Chikou confirmation (close above the close `displacement`
+  # candles ago) — crosses inside/below the cloud never buy.
+  # SELL on a Tenkan/Kijun cross down or a close crossing below
+  # the cloud bottom. Same stop-loss / take-profit / trailing
+  # stop / sizing / fees as the EMA variant, and the ATR exits,
+  # dynamic sizing and VWAP filter compose the same way.
+  # Backtest-only, like Bollinger — paper/live still run EMA
+  # and the default backtest strategy stays ema, so adding this
+  # section changes no existing behaviour. The windows must
+  # nest (tenkan < kijun < senkou_b). --ichimoku-tenkan-period /
+  # --ichimoku-kijun-period / --ichimoku-senkou-b-period /
+  # --ichimoku-displacement override these for one run.
+  ichimoku:
+    tenkan_period: 9
+    kijun_period: 26
+    senkou_b_period: 52
+    displacement: 26
 
   # Grid trading (python backtest.py --strategy grid / --compare).
   # Buys the dip: levels // 2 buy levels below the first candle's
@@ -213,6 +243,9 @@ risk:
   # 0 (or negative) disables the halt entirely.
   max_daily_loss_pct: 2.0
   # Binance Spot taker fee (0.1% by default; 0.075% with BNB discount).
+  # Must be >= 0 and < 100: a negative fee fabricates profit in
+  # simulation and 100%+ makes exit proceeds zero/negative, so
+  # unusable values refuse to start (2026-12-27).
   fee_pct: 0.1
 
 account:

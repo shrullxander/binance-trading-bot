@@ -1,5 +1,5 @@
 """Backtester for the EMA-crossover + RSI, RSI + MACD, Bollinger
-Bands mean-reversion, grid and DCA strategies.
+Bands mean-reversion, Ichimoku Cloud, grid and DCA strategies.
 
 Fetches historical klines from Binance's PUBLIC market-data endpoint
 (no API keys needed) and simulates the strategy candle by candle,
@@ -14,7 +14,7 @@ Run standalone:
     python backtest.py [--config config.yaml] [--symbol BTCUSDT]
                        [--symbols BTCUSDT,ETHUSDT,SOLUSDT]
                        [--interval 1h] [--limit 1000]
-                       [--strategy ema|rsi_macd|bollinger|grid|dca] [--compare]
+                       [--strategy ema|rsi_macd|bollinger|ichimoku|grid|dca] [--compare]
                        [--no-trailing-stop] [--atr] [--dynamic-sizing]
                        [--vwap] [--portfolio-breaker] [--alerts]
 
@@ -39,7 +39,14 @@ one run, mirroring the --atr flags. Bollinger is a signal variant
 like EMA / RSI + MACD — same exits, sizing, ATR / dynamic-sizing /
 VWAP options — buying the close's re-cross above the lower band
 and selling at the middle band; --bollinger-period /
---bollinger-num-std override strategy.bollinger for one run.)
+--bollinger-num-std override strategy.bollinger for one run.
+Ichimoku is likewise a signal variant: Tenkan/Kijun cross or a
+cloud breakout, only above the cloud (Senkou spans displaced
+forward, so no look-ahead) with Chikou confirmation, selling on
+a bearish cross or a close below the cloud bottom;
+--ichimoku-tenkan-period / --ichimoku-kijun-period /
+--ichimoku-senkou-b-period / --ichimoku-displacement override
+strategy.ichimoku for one run.)
 --no-trailing-stop disables the trailing stop for that run (same as
 setting strategy.trailing_stop_pct: 0 in config.yaml), so the default
 strategy can be compared with and without it on identical data.
@@ -85,15 +92,17 @@ from alerts import AlertSink, build_alert
 from market import (DEFAULT_BASE_URL, drop_forming_candle, get_klines,
                     klines_to_df)
 from strategy import (add_atr, add_bollinger_indicators,
-                      add_bollinger_signals, add_indicators,
+                      add_bollinger_signals, add_ichimoku_indicators,
+                      add_ichimoku_signals, add_indicators,
                       add_rsi_macd_indicators, add_rsi_macd_signals,
                       add_signals, add_vwap, atr_exit_levels,
                       bollinger_params, dca_params,
                       dca_take_profit_level, grid_levels,
+                      ichimoku_params,
                       portfolio_breaker_from_config,
                       risk_based_position_fraction, trailing_stop_level,
-                      validate_fixed_exit_pcts, vwap_entry_allowed,
-                      vwap_params)
+                      validate_fee_pct, validate_fixed_exit_pcts,
+                      vwap_entry_allowed, vwap_params)
 
 def _daily_loss_halted(daily_pnl, day, max_daily_loss):
     """True when the day's realised P&L hit the max-daily-loss halt.
@@ -112,10 +121,11 @@ def _daily_loss_halted(daily_pnl, day, max_daily_loss):
             and daily_pnl.get(day, 0.0) <= -max_daily_loss)
 
 
-STRATEGIES = ("ema", "rsi_macd", "bollinger", "grid", "dca")
+STRATEGIES = ("ema", "rsi_macd", "bollinger", "ichimoku",
+              "grid", "dca")
 # Strategies driven by BUY/SELL signals through the shared engine
 # (fixed/ATR exits, trailing stop, dynamic sizing, VWAP filter).
-_SIGNAL_STRATEGIES = ("ema", "rsi_macd", "bollinger")
+_SIGNAL_STRATEGIES = ("ema", "rsi_macd", "bollinger", "ichimoku")
 # Strategies with their own engine (no signals, no ATR exits, no
 # dynamic sizing, no trailing stop): the grid and DCA.
 _ENGINE_STRATEGIES = ("grid", "dca")
@@ -146,6 +156,16 @@ def _apply_strategy(df, cfg, strategy_name):
         # the previous candle's band too; +2 matches the other
         # signal variants' conservative warm-up.
         warmup = period + 2
+    elif strategy_name == "ichimoku":
+        tenkan, kijun, senkou_b, displacement = ichimoku_params(cfg)
+        df = add_ichimoku_indicators(df, tenkan, kijun, senkou_b,
+                                     displacement)
+        df = add_ichimoku_signals(df, displacement)
+        # First full cloud is candle senkou_b - 1 + displacement
+        # (Span B's midpoint, displaced forward) and a breakout
+        # needs the previous candle's cloud too; +2 matches the
+        # other signal variants' conservative warm-up.
+        warmup = senkou_b + displacement + 2
     elif strategy_name == "ema":
         df = add_indicators(df, strat["ema_fast"], strat["ema_slow"],
                             strat["rsi_period"])
@@ -260,7 +280,7 @@ def run_grid_backtest(cfg, symbol, interval, df, alert=None):
     spacing_pct = float(grid_cfg.get("spacing_pct", 1.0))
     capital_pct = float(grid_cfg.get("capital_per_grid_pct", 10.0))
     start_balance = float(cfg["account"]["starting_balance_usdt"])
-    fee = float(risk.get("fee_pct", 0.1)) / 100.0
+    fee = validate_fee_pct(risk.get("fee_pct", 0.1)) / 100.0
     max_daily_loss = float(risk["max_daily_loss_pct"]) / 100.0 * start_balance
 
     if len(df) < 1:
@@ -509,7 +529,7 @@ def run_dca_backtest(cfg, symbol, interval, df, alert=None):
     interval_candles, amount_pct, take_profit_pct, max_buys = \
         dca_params(cfg)
     start_balance = float(cfg["account"]["starting_balance_usdt"])
-    fee = float(risk.get("fee_pct", 0.1)) / 100.0
+    fee = validate_fee_pct(risk.get("fee_pct", 0.1)) / 100.0
     max_daily_loss = float(risk["max_daily_loss_pct"]) / 100.0 * start_balance
     amount = start_balance * amount_pct / 100.0
 
@@ -687,7 +707,7 @@ def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None,
     strat = cfg["strategy"]
     risk = cfg["risk"]
     start_balance = float(cfg["account"]["starting_balance_usdt"])
-    fee = float(risk.get("fee_pct", 0.1)) / 100.0
+    fee = validate_fee_pct(risk.get("fee_pct", 0.1)) / 100.0
     # Clamp to [0, 100%]: position_size_pct above 100 used to spend
     # more than the cash balance (cash went negative — silent
     # leverage on a long-only spot bot), while dynamic sizing was
@@ -991,6 +1011,12 @@ def run_backtest(cfg, symbol=None, interval=None, limit=None, base_url=None,
         period, num_std = bollinger_params(cfg)
         summary.update({"bollinger_period": period,
                         "bollinger_num_std": num_std})
+    if strategy_name == "ichimoku":
+        tenkan, kijun, senkou_b, displacement = ichimoku_params(cfg)
+        summary.update({"ichimoku_tenkan_period": tenkan,
+                        "ichimoku_kijun_period": kijun,
+                        "ichimoku_senkou_b_period": senkou_b,
+                        "ichimoku_displacement": displacement})
     return summary, pd.DataFrame(trades)
 
 
@@ -1064,6 +1090,14 @@ def print_summary(summary):
         print(f"Bollinger:       period {summary.get('bollinger_period')}, "
               f"{summary.get('bollinger_num_std'):g} std — buy the "
               f"re-cross above the lower band, sell at the middle band")
+    if summary.get("strategy") == "ichimoku":
+        print(f"Ichimoku:        Tenkan {summary.get('ichimoku_tenkan_period')} / "
+              f"Kijun {summary.get('ichimoku_kijun_period')} / "
+              f"Senkou B {summary.get('ichimoku_senkou_b_period')}, "
+              f"displacement {summary.get('ichimoku_displacement')} — "
+              f"buy a Tenkan/Kijun cross or cloud breakout above "
+              f"the cloud (Chikou-confirmed), sell on a bearish "
+              f"cross or below the cloud")
     print(f"Portfolio breaker: {_breaker_line(summary)}")
     print(f"Starting balance:  ${summary['starting_balance_usdt']:,.2f}")
     print(f"Final balance:     ${summary['final_balance_usdt']:,.2f}")
@@ -1275,6 +1309,15 @@ def aggregate_summaries(summaries):
         # strategies, whose summaries carry no such keys).
         "bollinger_period": summaries[0].get("bollinger_period"),
         "bollinger_num_std": summaries[0].get("bollinger_num_std"),
+        # Ichimoku parameters likewise.
+        "ichimoku_tenkan_period": summaries[0].get(
+            "ichimoku_tenkan_period"),
+        "ichimoku_kijun_period": summaries[0].get(
+            "ichimoku_kijun_period"),
+        "ichimoku_senkou_b_period": summaries[0].get(
+            "ichimoku_senkou_b_period"),
+        "ichimoku_displacement": summaries[0].get(
+            "ichimoku_displacement"),
     }
 
 
@@ -1297,7 +1340,7 @@ def _run_joint_portfolio_backtest(cfg, symbols, interval, limit, base_url,
     strat = cfg["strategy"]
     risk = cfg["risk"]
     start_balance = float(cfg["account"]["starting_balance_usdt"])
-    fee = float(risk.get("fee_pct", 0.1)) / 100.0
+    fee = validate_fee_pct(risk.get("fee_pct", 0.1)) / 100.0
     pos_pct = min(max(float(risk["position_size_pct"]) / 100.0, 0.0), 1.0)
     sl_pct = float(strat["stop_loss_pct"]) / 100.0
     tp_pct = float(strat["take_profit_pct"]) / 100.0
@@ -1735,6 +1778,13 @@ def _run_joint_portfolio_backtest(cfg, symbols, interval, limit, base_url,
             period, num_std = bollinger_params(cfg)
             summary.update({"bollinger_period": period,
                             "bollinger_num_std": num_std})
+        if strategy_name == "ichimoku":
+            tenkan, kijun, senkou_b, displacement = \
+                ichimoku_params(cfg)
+            summary.update({"ichimoku_tenkan_period": tenkan,
+                            "ichimoku_kijun_period": kijun,
+                            "ichimoku_senkou_b_period": senkou_b,
+                            "ichimoku_displacement": displacement})
         if strategy_name == "dca":
             summary.update({
                 "dca_interval_candles": dca_interval,
@@ -2068,6 +2118,64 @@ def add_bollinger_arguments(parser):
     return parser
 
 
+def apply_ichimoku_overrides(cfg, tenkan_period=None,
+                             kijun_period=None,
+                             senkou_b_period=None,
+                             displacement=None):
+    """Apply --ichimoku-* CLI overrides; return the config to use.
+
+    The input config is never mutated: overrides land on a deep
+    copy. Shared by backtest.py and bot.py backtest. Values are
+    validated by strategy.ichimoku_params when the Ichimoku
+    variant runs, so a bad flag fails with the same message as
+    a bad config value.
+    """
+    if (tenkan_period is None and kijun_period is None
+            and senkou_b_period is None and displacement is None):
+        return cfg
+    cfg = copy.deepcopy(cfg)
+    ichi_cfg = cfg.setdefault("strategy", {}).setdefault(
+        "ichimoku", {})
+    if tenkan_period is not None:
+        ichi_cfg["tenkan_period"] = tenkan_period
+    if kijun_period is not None:
+        ichi_cfg["kijun_period"] = kijun_period
+    if senkou_b_period is not None:
+        ichi_cfg["senkou_b_period"] = senkou_b_period
+    if displacement is not None:
+        ichi_cfg["displacement"] = displacement
+    return cfg
+
+
+def add_ichimoku_arguments(parser):
+    """Shared --ichimoku-* flags for backtest.py / bot.py."""
+    parser.add_argument("--ichimoku-tenkan-period", type=int,
+                        default=None,
+                        help="Ichimoku Tenkan-sen window in "
+                             "candles, e.g. 9 (overrides "
+                             "strategy.ichimoku.tenkan_period; "
+                             "only affects --strategy ichimoku / "
+                             "--compare).")
+    parser.add_argument("--ichimoku-kijun-period", type=int,
+                        default=None,
+                        help="Ichimoku Kijun-sen window in "
+                             "candles, e.g. 26 (overrides "
+                             "strategy.ichimoku.kijun_period).")
+    parser.add_argument("--ichimoku-senkou-b-period", type=int,
+                        default=None,
+                        help="Ichimoku Senkou Span B window in "
+                             "candles, e.g. 52 (overrides "
+                             "strategy.ichimoku.senkou_b_period).")
+    parser.add_argument("--ichimoku-displacement", type=int,
+                        default=None,
+                        help="Ichimoku displacement in candles, "
+                             "e.g. 26: Senkou spans are plotted "
+                             "this far forward, Chikou this far "
+                             "back (overrides "
+                             "strategy.ichimoku.displacement).")
+    return parser
+
+
 def apply_dca_overrides(cfg, interval_candles=None, amount_pct=None,
                         take_profit_pct=None):
     """Apply --dca-* CLI overrides; return the config to use.
@@ -2112,7 +2220,7 @@ def add_dca_arguments(parser):
 def main():
     parser = argparse.ArgumentParser(
         description="Backtest the EMA+RSI, RSI+MACD, Bollinger, "
-                    "grid and DCA strategies.")
+                    "Ichimoku, grid and DCA strategies.")
     parser.add_argument("--config", default="config.yaml")
     parser.add_argument("--symbol", default=None,
                         help="Single symbol (default: config symbol).")
@@ -2148,6 +2256,7 @@ def main():
     add_portfolio_breaker_arguments(parser)
     add_dca_arguments(parser)
     add_bollinger_arguments(parser)
+    add_ichimoku_arguments(parser)
     parser.add_argument("--alerts", action=argparse.BooleanOptionalAction,
                         default=None,
                         help="Emit trade alerts (JSON lines to stdout + "
@@ -2200,6 +2309,11 @@ def main():
     cfg = apply_bollinger_overrides(
         cfg, period=args.bollinger_period,
         num_std=args.bollinger_num_std)
+    cfg = apply_ichimoku_overrides(
+        cfg, tenkan_period=args.ichimoku_tenkan_period,
+        kijun_period=args.ichimoku_kijun_period,
+        senkou_b_period=args.ichimoku_senkou_b_period,
+        displacement=args.ichimoku_displacement)
     symbols = resolve_symbols(cfg, args.symbols, args.symbol)
     # Backtests only emit alerts with --alerts (their tables stay clean
     # otherwise); the config switch does not turn them on here.
